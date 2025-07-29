@@ -1,7 +1,7 @@
 mod tracker;
 
 use std::net::{TcpListener, TcpStream};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::thread;
 use std::fs::{self, File};
 use std::env;
@@ -178,18 +178,7 @@ fn main() {
         register_with_tracker(&peer_addr, tracker_addr);
 
         // loop for user input
-        let stdin = std::io::stdin();
-        loop {
-            println!("Enter filename to download (or 'exit'): ");
-            let mut input = String::new();
-            stdin.read_line(&mut input).unwrap();
-            let input = input.trim();
-            if input == "exit" {
-                break;
-            }
-
-            query_tracker_and_download(input, tracker_addr);
-        }
+        tui_peer(tracker_addr);
 
     } else {
         println!("Usage:");
@@ -197,4 +186,57 @@ fn main() {
         println!("Run peer: cargo run -- peer <port> <tracker_addr>");
     }
 }
+
+use crossterm::{
+    event::{self, Event, KeyCode},
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+};
+
+fn tui_peer(tracker_addr: &str) {
+    enable_raw_mode().unwrap();
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen).unwrap();
+
+    println!("\x1b[2J\x1b[1;1H"); // Clear screen
+    println!("📡 P2P File Sharing (TUI Mode)");
+    println!();
+    println!("Press 'd' to download a file");
+    println!("Press 'q' to quit");
+
+    loop {
+        if event::poll(std::time::Duration::from_millis(100)).unwrap() {
+            if let Event::Key(key) = event::read().unwrap() {
+                match key.code {
+                    KeyCode::Char('q') => break,
+                    KeyCode::Char('d') => {
+                        disable_raw_mode().unwrap();
+                        execute!(stdout, LeaveAlternateScreen).unwrap();
+                        println!();
+                        print!("Enter filename to download: ");
+                        io::stdout().flush().unwrap();
+                        let mut input = String::new();
+                        io::stdin().read_line(&mut input).unwrap();
+                        let filename = input.trim();
+                        query_tracker_and_download(filename, tracker_addr);
+
+                        // Re-enable TUI
+                        enable_raw_mode().unwrap();
+                        execute!(stdout, EnterAlternateScreen).unwrap();
+                        println!("\x1b[2J\x1b[1;1H");
+                        println!("📡 P2P File Sharing (TUI Mode)");
+                        println!();
+                        println!("Press 'd' to download a file");
+                        println!("Press 'q' to quit");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    disable_raw_mode().unwrap();
+    execute!(stdout, LeaveAlternateScreen).unwrap();
+}
+
 
