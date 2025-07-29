@@ -3,8 +3,100 @@ mod tracker;
 use std::net::{TcpListener, TcpStream};
 use std::io::{Read, Write};
 use std::thread;
-use std::fs::File;
+use std::fs::{self, File};
 use std::env;
+//use std::thread;
+
+fn start_file_server(port: &str) {
+    let listener = TcpListener::bind(format!("127.0.0.1:{}", port)).unwrap();
+    println!("Peer file server listening on {}", port);
+
+    for stream in listener.incoming() {
+        if let Ok(mut stream) = stream {
+            thread::spawn(move || {
+                let mut buffer = [0; 512];
+                if let Ok(size) = stream.read(&mut buffer) {
+                    let msg = String::from_utf8_lossy(&buffer[..size]);
+                    let parts: Vec<&str> = msg.trim().split('|').collect();
+                    if parts[0] == "GET" {
+                        let filename = parts[1];
+                        let path = format!("files/{}", filename);
+                        match fs::read(&path) {
+                            Ok(data) => {
+                                stream.write_all(&data).unwrap();
+                            }
+                            Err(_) => {
+                                stream.write_all(b"ERROR").unwrap();
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn register_with_tracker(peer_addr: &str, tracker_addr: &str) {
+    let files = fs::read_dir("files").unwrap();
+    let mut file_list = Vec::new();
+
+    for entry in files {
+        if let Ok(entry) = entry {
+            if let Some(name) = entry.file_name().to_str() {
+                file_list.push(name.to_string());
+            }
+        }
+    }
+
+    let msg = format!("REGISTER|{}|{}", peer_addr, file_list.join(","));
+    if let Ok(mut stream) = TcpStream::connect(tracker_addr) {
+        stream.write_all(msg.as_bytes()).unwrap();
+        let mut buf = [0; 512];
+        stream.read(&mut buf).unwrap();
+        println!("Registered with tracker");
+    } else {
+        println!("Failed to connect to tracker");
+    }
+}
+
+fn query_tracker_and_download(filename: &str, tracker_addr: &str) {
+    let query = format!("QUERY|{}", filename);
+    if let Ok(mut tracker_stream) = TcpStream::connect(tracker_addr) {
+        tracker_stream.write_all(query.as_bytes()).unwrap();
+
+        let mut buf = [0; 512];
+        let size = tracker_stream.read(&mut buf).unwrap();
+        let response = String::from_utf8_lossy(&buf[..size]);
+
+        if response == "NOT_FOUND" {
+            println!("File not found in network.");
+            return;
+        }
+
+        let peers: Vec<&str> = response.split(',').collect();
+        for peer in peers {
+            if let Ok(mut peer_stream) = TcpStream::connect(peer) {
+                let request = format!("GET|{}", filename);
+                peer_stream.write_all(request.as_bytes()).unwrap();
+
+                let mut file_buf = Vec::new();
+                peer_stream.read_to_end(&mut file_buf).unwrap();
+
+                if file_buf == b"ERROR" {
+                    println!("Peer failed to send file.");
+                    continue;
+                }
+
+                fs::write(format!("downloads/{}", filename), &file_buf).unwrap();
+                println!("Downloaded {} from {}", filename, peer);
+                return;
+            }
+        }
+
+        println!("Failed to download from all peers.");
+    }
+}
+
 
 fn handle_client(mut stream: TcpStream) {
     let mut buffer = [0; 512];
@@ -71,8 +163,34 @@ fn main() {
         let port = &args[2];
         let tracker_addr = &args[3];
 
-        // Start peer logic here
-        // e.g., run server, register, etc.
+        let peer_addr = format!("127.0.0.1:{}", port);
+
+        // start server in background
+        let port_clone = port.clone().to_string();
+        thread::spawn(move || {
+            start_file_server(&port_clone);
+        });
+
+        // wait a bit so file server is ready
+        std::thread::sleep(std::time::Duration::from_millis(500));
+
+        // register with tracker
+        register_with_tracker(&peer_addr, tracker_addr);
+
+        // loop for user input
+        let stdin = std::io::stdin();
+        loop {
+            println!("Enter filename to download (or 'exit'): ");
+            let mut input = String::new();
+            stdin.read_line(&mut input).unwrap();
+            let input = input.trim();
+            if input == "exit" {
+                break;
+            }
+
+            query_tracker_and_download(input, tracker_addr);
+        }
+
     } else {
         println!("Usage:");
         println!("Run tracker: cargo run -- tracker <port>");
