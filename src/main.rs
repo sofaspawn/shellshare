@@ -1,4 +1,5 @@
-// main.rs
+mod tracker;
+
 use std::net::{TcpListener, TcpStream};
 use std::io::{Read, Write};
 use std::thread;
@@ -64,17 +65,18 @@ fn start_client(addr: &str, filename: &str) {
 fn main() {
     let args: Vec<String> = env::args().collect();
 
-    if args.len() < 2 {
-        println!("Usage: {} [server port|client addr filename]", args[0]);
-        return;
-    }
+    if args.len() >= 2 && args[1] == "tracker" && args.len() == 3 {
+        tracker::start_tracker(&args[2]);
+    } else if args.len() >= 4 && args[1] == "peer" {
+        let port = &args[2];
+        let tracker_addr = &args[3];
 
-    if args[1] == "server" && args.len() == 3 {
-        start_server(&args[2]);
-    } else if args[1] == "client" && args.len() == 4 {
-        start_client(&args[2], &args[3]);
+        // Start peer logic here
+        // e.g., run server, register, etc.
     } else {
-        println!("Invalid arguments.");
+        println!("Usage:");
+        println!("Run tracker: cargo run -- tracker <port>");
+        println!("Run peer: cargo run -- peer <port> <tracker_addr>");
     }
 }
 
