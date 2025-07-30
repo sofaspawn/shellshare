@@ -155,37 +155,89 @@ fn start_client(addr: &str, filename: &str) {
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
+    enable_raw_mode().unwrap();
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen).unwrap();
 
-    if args.len() >= 2 && args[1] == "tracker" && args.len() == 3 {
-        tracker::start_tracker(&args[2]);
-    } else if args.len() >= 4 && args[1] == "peer" {
-        let port = &args[2];
-        let tracker_addr = &args[3];
+    println!("\x1b[2J\x1b[1;1H"); // Clear screen
+    println!("📡 Welcome to P2P File Sharing");
+    println!("-----------------------------");
+    println!("1. Start Tracker");
+    println!("2. Start Peer");
+    println!("q. Quit");
 
-        let peer_addr = format!("127.0.0.1:{}", port);
+    let mut mode = None;
 
-        // start server in background
-        let port_clone = port.clone().to_string();
-        thread::spawn(move || {
-            start_file_server(&port_clone);
-        });
+    loop {
+        if event::poll(std::time::Duration::from_millis(100)).unwrap() {
+            if let Event::Key(key) = event::read().unwrap() {
+                match key.code {
+                    KeyCode::Char('1') => {
+                        mode = Some("tracker");
+                        break;
+                    }
+                    KeyCode::Char('2') => {
+                        mode = Some("peer");
+                        break;
+                    }
+                    KeyCode::Char('q') => {
+                        disable_raw_mode().unwrap();
+                        execute!(stdout, LeaveAlternateScreen).unwrap();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 
-        // wait a bit so file server is ready
-        std::thread::sleep(std::time::Duration::from_millis(500));
+    disable_raw_mode().unwrap();
+    execute!(stdout, LeaveAlternateScreen).unwrap();
 
-        // register with tracker
-        register_with_tracker(&peer_addr, tracker_addr);
+    match mode {
+        Some("tracker") => {
+            print!("Enter port to start tracker on: ");
+            io::stdout().flush().unwrap();
+            let mut port = String::new();
+            io::stdin().read_line(&mut port).unwrap();
+            let port = port.trim().to_string();
 
-        // loop for user input
-        tui_peer(tracker_addr);
+            tracker::start_tracker(&port);
+        }
+        Some("peer") => {
+            print!("Enter port for this peer: ");
+            io::stdout().flush().unwrap();
+            let mut port = String::new();
+            io::stdin().read_line(&mut port).unwrap();
+            let port = port.trim().to_string();
 
-    } else {
-        println!("Usage:");
-        println!("Run tracker: cargo run -- tracker <port>");
-        println!("Run peer: cargo run -- peer <port> <tracker_addr>");
+            print!("Enter tracker address (e.g. 127.0.0.1:9000): ");
+            io::stdout().flush().unwrap();
+            let mut tracker_addr = String::new();
+            io::stdin().read_line(&mut tracker_addr).unwrap();
+            let tracker_addr = tracker_addr.trim().to_string();
+
+            let peer_addr = format!("127.0.0.1:{}", port);
+
+            // Start peer server in background
+            let port_clone = port.clone();
+            thread::spawn(move || {
+                start_file_server(&port_clone);
+            });
+
+            // wait a bit so file server is ready
+            thread::sleep(std::time::Duration::from_millis(500));
+
+            // register with tracker
+            register_with_tracker(&peer_addr, &tracker_addr);
+
+            // now run TUI for peer interaction
+            tui_peer(&tracker_addr);
+        }
+        _ => {}
     }
 }
+
 
 use crossterm::{
     event::{self, Event, KeyCode},
