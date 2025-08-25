@@ -11,35 +11,68 @@
 [![Discord Chat](https://img.shields.io/discord/760928671698649098.svg)](https://discord.gg/498KVdSKWR)
 
 [![DOCS](https://img.shields.io/badge/Documentation-see%20docs-green?style=flat-square&logo=appveyor)](INSERT_LINK_FOR_DOCS_HERE) 
-  [![UI ](https://img.shields.io/badge/User%20Interface-Link%20to%20UI-orange?style=flat-square&logo=appveyor)](INSERT_UI_LINK_HERE)
+[![UI ](https://img.shields.io/badge/User%20Interface-Link%20to%20UI-orange?style=flat-square&logo=appveyor)](INSERT_UI_LINK_HERE)
 
 
 ## Features
-- [ ]  < feature >
-- [ ]  < feature >
-- [ ]  < feature >
-- [ ]  < feature >
+- [x] Tracker-based peer discovery
+- [x] Seamless peer-to-peer file sharing
+- [x] CLI interface with multiple commands and flags
+- [x] Support for uploading and downloading files
+- [x] Search functionality for available files in the network
+- [x] Robust error handling and graceful peer disconnection
 
 <br>
 
 ## Dependencies
- - < dependency >
- - < dependency >
+ - Rust (>= 1.70)
+ - Cargo
+ - tokio
+ - clap
+ - serde / serde_json
 
+<br>
 
 ## Running
 
-
-< directions to install > 
+**Clone the repo**
 ```bash
-< insert code >
+git clone https://github.com/sofaspawn/p2p-file-sharing.git
+cd p2p-file-sharing
 ```
 
-< directions to execute >
-
+**Build the project**
 ```bash
-< insert code >
+cargo build --release
 ```
+
+**Run the tracker**
+```bash
+cargo run -- tracker --port 8080
+```
+
+**Run a peer**
+```bash
+cargo run -- peer --tracker 127.0.0.1:8080 --port 9001
+```
+
+**Commands**
+- Upload a file  
+```bash
+cargo run -- peer --tracker 127.0.0.1:8080 --port 9001 upload <file_path>
+```  
+
+- Download a file  
+```bash
+cargo run -- peer --tracker 127.0.0.1:8080 --port 9001 download <file_name>
+```  
+
+- List available files  
+```bash
+cargo run -- peer --tracker 127.0.0.1:8080 --port 9001 list
+```  
+
+<br>
 
 ## Contributors
 
