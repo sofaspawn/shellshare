@@ -2,7 +2,7 @@
 <a href="https://dscvit.com">
 	<img width="400" src="https://user-images.githubusercontent.com/56252312/159312411-58410727-3933-4224-b43e-4e9b627838a3.png#gh-light-mode-only" alt="GDSC VIT"/>
 </a>
-	<h2 align="center"> Distributed Peer-to-Peer File Sharing Service </h2>
+	<h2 align="center"> shellshare </h2>
 	<h4 align="center"> Share files over a p2p network blazingly fast. <h4>
 </p>
 
