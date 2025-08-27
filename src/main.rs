@@ -1,11 +1,41 @@
 mod tracker;
 
 use std::net::{TcpListener, TcpStream};
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::thread;
-use std::fs::{self, File};
-use std::env;
-//use std::thread;
+use std::fs;
+use std::time::Duration;
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "ShellShare")]
+#[command(about = "CLI application to share files peer-to-peer", long_about = None)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    Tracker {
+        #[arg(short, long)]
+        port: String,
+    },
+    Peer {
+        #[arg(short, long)]
+        port: String,
+
+        #[arg(short, long)]
+        tracker: String,
+    },
+    Download {
+        #[arg(short, long)]
+        file: String,
+
+        #[arg(short, long)]
+        tracker: String,
+    },
+}
 
 fn start_file_server(port: &str) {
     let listener = TcpListener::bind(format!("127.0.0.1:{}", port)).unwrap();
@@ -14,7 +44,7 @@ fn start_file_server(port: &str) {
     for stream in listener.incoming() {
         if let Ok(mut stream) = stream {
             thread::spawn(move || {
-                let mut buffer = [0; 512];
+                let mut buffer: [u8; 512] = [0; 512];
                 if let Ok(size) = stream.read(&mut buffer) {
                     let msg = String::from_utf8_lossy(&buffer[..size]);
                     let parts: Vec<&str> = msg.trim().split('|').collect();
@@ -97,198 +127,30 @@ fn query_tracker_and_download(filename: &str, tracker_addr: &str) {
     }
 }
 
-
-fn handle_client(mut stream: TcpStream) {
-    let mut buffer = [0; 512];
-    match stream.read(&mut buffer) {
-        Ok(size) => {
-            let request = String::from_utf8_lossy(&buffer[..size]);
-            println!("Received: {}", request);
-
-            if request.starts_with("GET ") {
-                let filename = request.trim_start_matches("GET ").trim();
-                if let Ok(mut file) = File::open(filename) {
-                    let mut file_buffer = Vec::new();
-                    file.read_to_end(&mut file_buffer).unwrap();
-                    stream.write_all(&file_buffer).unwrap();
-                } else {
-                    stream.write_all(b"File not found").unwrap();
-                }
-            }
-        },
-        Err(e) => eprintln!("Failed to read from stream: {}", e),
-    }
-}
-
-fn start_server(port: &str) {
-    let listener = TcpListener::bind(format!("127.0.0.1:{}", port)).unwrap();
-    println!("Server listening on port {}", port);
-
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
-                thread::spawn(|| {
-                    handle_client(stream);
-                });
-            },
-            Err(e) => eprintln!("Connection failed: {}", e),
-        }
-    }
-}
-
-fn start_client(addr: &str, filename: &str) {
-    match TcpStream::connect(addr) {
-        Ok(mut stream) => {
-            let request = format!("GET {}", filename);
-            stream.write_all(request.as_bytes()).unwrap();
-
-            let mut buffer = Vec::new();
-            stream.read_to_end(&mut buffer).unwrap();
-
-            let mut out_file = File::create(format!("downloaded_{}", filename)).unwrap();
-            out_file.write_all(&buffer).unwrap();
-
-            println!("File downloaded as downloaded_{}", filename);
-        },
-        Err(e) => eprintln!("Failed to connect: {}", e),
-    }
-}
-
 fn main() {
-    enable_raw_mode().unwrap();
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen).unwrap();
+    let cli = Cli::parse();
 
-    println!("\x1b[2J\x1b[1;1H"); // Clear screen
-    println!("📡 Welcome to P2P File Sharing");
-    println!("-----------------------------");
-    println!("1. Start Tracker");
-    println!("2. Start Peer");
-    println!("q. Quit");
-
-    let mut mode = None;
-
-    loop {
-        if event::poll(std::time::Duration::from_millis(100)).unwrap() {
-            if let Event::Key(key) = event::read().unwrap() {
-                match key.code {
-                    KeyCode::Char('1') => {
-                        mode = Some("tracker");
-                        break;
-                    }
-                    KeyCode::Char('2') => {
-                        mode = Some("peer");
-                        break;
-                    }
-                    KeyCode::Char('q') => {
-                        disable_raw_mode().unwrap();
-                        execute!(stdout, LeaveAlternateScreen).unwrap();
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    disable_raw_mode().unwrap();
-    execute!(stdout, LeaveAlternateScreen).unwrap();
-
-    match mode {
-        Some("tracker") => {
-            print!("Enter port to start tracker on: ");
-            io::stdout().flush().unwrap();
-            let mut port = String::new();
-            io::stdin().read_line(&mut port).unwrap();
-            let port = port.trim().to_string();
-
+    match cli.command {
+        Commands::Tracker { port } => {
             tracker::start_tracker(&port);
         }
-        Some("peer") => {
-            print!("Enter port for this peer: ");
-            io::stdout().flush().unwrap();
-            let mut port = String::new();
-            io::stdin().read_line(&mut port).unwrap();
-            let port = port.trim().to_string();
-
-            print!("Enter tracker address (e.g. 127.0.0.1:9000): ");
-            io::stdout().flush().unwrap();
-            let mut tracker_addr = String::new();
-            io::stdin().read_line(&mut tracker_addr).unwrap();
-            let tracker_addr = tracker_addr.trim().to_string();
-
+        Commands::Peer { port, tracker } => {
             let peer_addr = format!("127.0.0.1:{}", port);
-
-            // Start peer server in background
             let port_clone = port.clone();
+
             thread::spawn(move || {
                 start_file_server(&port_clone);
             });
 
-            // wait a bit so file server is ready
-            thread::sleep(std::time::Duration::from_millis(500));
-
-            // register with tracker
-            register_with_tracker(&peer_addr, &tracker_addr);
-
-            // now run TUI for peer interaction
-            tui_peer(&tracker_addr);
-        }
-        _ => {}
-    }
-}
-
-
-use crossterm::{
-    event::{self, Event, KeyCode},
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-};
-
-fn tui_peer(tracker_addr: &str) {
-    enable_raw_mode().unwrap();
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen).unwrap();
-
-    println!("\x1b[2J\x1b[1;1H"); // Clear screen
-    println!("📡 P2P File Sharing (TUI Mode)");
-    println!();
-    println!("Press 'd' to download a file");
-    println!("Press 'q' to quit");
-
-    loop {
-        if event::poll(std::time::Duration::from_millis(100)).unwrap() {
-            if let Event::Key(key) = event::read().unwrap() {
-                match key.code {
-                    KeyCode::Char('q') => break,
-                    KeyCode::Char('d') => {
-                        disable_raw_mode().unwrap();
-                        execute!(stdout, LeaveAlternateScreen).unwrap();
-                        println!();
-                        print!("Enter filename to download: ");
-                        io::stdout().flush().unwrap();
-                        let mut input = String::new();
-                        io::stdin().read_line(&mut input).unwrap();
-                        let filename = input.trim();
-                        query_tracker_and_download(filename, tracker_addr);
-
-                        // Re-enable TUI
-                        enable_raw_mode().unwrap();
-                        execute!(stdout, EnterAlternateScreen).unwrap();
-                        println!("\x1b[2J\x1b[1;1H");
-                        println!("📡 P2P File Sharing (TUI Mode)");
-                        println!();
-                        println!("Press 'd' to download a file");
-                        println!("Press 'q' to quit");
-                    }
-                    _ => {}
-                }
+            thread::sleep(Duration::from_millis(500));
+            register_with_tracker(&peer_addr, &tracker);
+            println!("Peer running. Listening on {} and connected to tracker {}", port, tracker);
+            loop {
+                thread::sleep(Duration::from_secs(60));
             }
         }
+        Commands::Download { file, tracker } => {
+            query_tracker_and_download(&file, &tracker);
+        }
     }
-
-    disable_raw_mode().unwrap();
-    execute!(stdout, LeaveAlternateScreen).unwrap();
 }
-
-
