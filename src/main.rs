@@ -7,6 +7,8 @@ use std::fs;
 use std::time::Duration;
 use clap::{Parser, Subcommand};
 
+use colored::*;
+
 #[derive(Parser)]
 #[command(name = "ShellShare")]
 #[command(about = "CLI application to share files peer-to-peer", long_about = None)]
@@ -127,7 +129,44 @@ fn query_tracker_and_download(filename: &str, tracker_addr: &str) {
     }
 }
 
+fn print_ascii_logo() {
+    match fs::read_to_string("logo-ascii.txt") {
+        Ok(logo) => {
+            // Define a smoother gradient palette
+            let palette = [
+                "bright_red",
+                "red",
+                "magenta",
+                "bright_magenta",
+                "purple",
+            ];
+
+            for (i, line) in logo.lines().enumerate() {
+                let color = match i % palette.len() {
+                    0 => line.bright_red(),
+                    1 => line.red(),
+                    2 => line.magenta(),
+                    3 => line.bright_magenta(),
+                    _ => line.purple(),
+                };
+                println!("{}", color.bold());
+            }
+        }
+        Err(_) => {
+            println!(
+                "{}",
+                "ShellShare - Peer-to-Peer File Sharing"
+                    .bright_magenta()
+                    .bold()
+            );
+        }
+    }
+}
+
+
+
 fn main() {
+    print_ascii_logo();
     let cli = Cli::parse();
 
     match cli.command {
