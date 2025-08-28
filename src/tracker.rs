@@ -1,3 +1,4 @@
+// tracker.rs
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -19,12 +20,27 @@ fn handle_client(mut stream: TcpStream, index: FileIndex) {
                     return;
                 }
                 let peer = parts[1].to_string();
-                let files = parts[2].split(',').filter(|s| !s.is_empty()).map(|s| s.trim().to_string());
+                let files: Vec<String> = parts[2]
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.trim().to_string())
+                    .collect();
 
                 let mut idx = index.lock().unwrap();
-                for file in files {
-                    idx.entry(file).or_default().push(peer.clone());
+
+                // Clean old peer entries before adding fresh ones
+                for peers in idx.values_mut() {
+                    peers.retain(|p| p != &peer);
                 }
+
+                // Insert updated files
+                for file in files {
+                    let entry = idx.entry(file).or_default();
+                    if !entry.contains(&peer) {
+                        entry.push(peer.clone());
+                    }
+                }
+
                 let _ = stream.write_all(b"OK");
             }
 
