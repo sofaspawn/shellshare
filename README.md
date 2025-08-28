@@ -77,6 +77,10 @@ shellshare peer --tracker 127.0.0.1:8080 --port 9001 download <file_name>
 shellshare peer --tracker 127.0.0.1:8080 --port 9001 list
 ```  
 
+<video src="shellshare_demo.mp4" controls width="600">
+  Your browser does not support the video tag.
+</video>
+
 <br>
 
 ## Contributors
