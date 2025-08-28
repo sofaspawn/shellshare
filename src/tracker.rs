@@ -7,28 +7,55 @@ use std::thread;
 type FileIndex = Arc<Mutex<HashMap<String, Vec<String>>>>;
 
 fn handle_client(mut stream: TcpStream, index: FileIndex) {
-    let mut buffer = [0; 512];
+    let mut buffer = [0; 1024];
     if let Ok(size) = stream.read(&mut buffer) {
         let msg = String::from_utf8_lossy(&buffer[..size]);
         let parts: Vec<&str> = msg.trim().split('|').collect();
 
-        if parts[0] == "REGISTER" {
-            let peer = parts[1].to_string();
-            let files = parts[2].split(',').map(|s| s.trim().to_string());
+        match parts[0] {
+            "REGISTER" => {
+                if parts.len() < 3 {
+                    let _ = stream.write_all(b"INVALID_REGISTER");
+                    return;
+                }
+                let peer = parts[1].to_string();
+                let files = parts[2].split(',').filter(|s| !s.is_empty()).map(|s| s.trim().to_string());
 
-            let mut idx = index.lock().unwrap();
-            for file in files {
-                idx.entry(file).or_default().push(peer.clone());
+                let mut idx = index.lock().unwrap();
+                for file in files {
+                    idx.entry(file).or_default().push(peer.clone());
+                }
+                let _ = stream.write_all(b"OK");
             }
-            stream.write_all(b"OK").unwrap();
-        } else if parts[0] == "QUERY" {
-            let filename = parts[1].trim();
-            let idx = index.lock().unwrap();
-            if let Some(peers) = idx.get(filename) {
-                let response = peers.join(",");
-                stream.write_all(response.as_bytes()).unwrap();
-            } else {
-                stream.write_all(b"NOT_FOUND").unwrap();
+
+            "QUERY" => {
+                if parts.len() < 2 {
+                    let _ = stream.write_all(b"INVALID_QUERY");
+                    return;
+                }
+                let filename = parts[1].trim();
+                let idx = index.lock().unwrap();
+                if let Some(peers) = idx.get(filename) {
+                    let response = peers.join(",");
+                    let _ = stream.write_all(response.as_bytes());
+                } else {
+                    let _ = stream.write_all(b"NOT_FOUND");
+                }
+            }
+
+            "LIST" => {
+                let idx = index.lock().unwrap();
+                if idx.is_empty() {
+                    let _ = stream.write_all(b"");
+                } else {
+                    let files: Vec<String> = idx.keys().cloned().collect();
+                    let response = files.join("\n");
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            }
+
+            _ => {
+                let _ = stream.write_all(b"UNKNOWN_COMMAND");
             }
         }
     }

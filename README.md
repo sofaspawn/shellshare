@@ -46,30 +46,35 @@ cd p2p-file-sharing
 cargo build --release
 ```
 
+**Download binary locally** 
+```bash
+cargo install --path .
+```  
+
 **Run the tracker**
 ```bash
-cargo run -- tracker --port 8080
+shellshare tracker --port 8080
 ```
 
 **Run a peer**
 ```bash
-cargo run -- peer --tracker 127.0.0.1:8080 --port 9001
+shellshare peer --tracker 127.0.0.1:8080 --port 9001
 ```
 
 **Commands**
 - Upload a file  
 ```bash
-cargo run -- peer --tracker 127.0.0.1:8080 --port 9001 upload <file_path>
+shellshare peer --tracker 127.0.0.1:8080 --port 9001 upload <file_path>
 ```  
 
 - Download a file  
 ```bash
-cargo run -- peer --tracker 127.0.0.1:8080 --port 9001 download <file_name>
+shellshare peer --tracker 127.0.0.1:8080 --port 9001 download <file_name>
 ```  
 
 - List available files  
 ```bash
-cargo run -- peer --tracker 127.0.0.1:8080 --port 9001 list
+shellshare peer --tracker 127.0.0.1:8080 --port 9001 list
 ```  
 
 <br>
