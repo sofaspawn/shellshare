@@ -192,7 +192,7 @@ async fn main() -> Result<()> {
             let listener = TcpListener::bind((bind, port)).await.context("binding tracker")?;
             eprintln!("Tracker listening on {}", listener.local_addr()?);
             tokio::select! {
-                r = tracker::run(listener) => r,
+                r = tracker::Tracker::default().run(listener) => r,
                 r = shutdown() => Ok(r?),
             }
         }

@@ -96,18 +96,12 @@ impl Launcher {
     fn draw(&self, f: &mut Frame) {
         let Some(area) = screen(f) else { return };
         let compact = area.height < 19 || area.width < 60;
-        let panel = center(area, 72, if compact { 14 } else { 19 });
-        let [brand, body, notice, keys] = Layout::vertical([
-            Length(if compact { 1 } else { 3 }),
-            Min(1),
-            Length(if compact { 1 } else { 2 }),
-            Length(1),
-        ])
-        .areas(panel);
-        f.render_widget(
-            Line::from(vec!["  ⇄  Shellshare  ".bg(ACCENT).fg(INK).bold(), "   Peer-to-peer files".fg(MUTED)]),
-            brand,
-        );
+        let (height, top, bottom) = if compact { (14, 1, 1) } else { (19, 3, 2) };
+        let panel = center(area, 72, height);
+        let [brand, body, notice, keys] =
+            Layout::vertical([Length(top), Min(1), Length(bottom), Length(1)]).areas(panel);
+        let name = "  ⇄  Shellshare  ".bg(ACCENT).fg(INK).bold();
+        f.render_widget(Line::from(vec![name, "   Peer-to-peer files".fg(MUTED)]), brand);
         let title = if self.setup.is_some() { MENU[self.choice].0 } else { "Start a session" };
         let block = panel_block(title);
         let inner = block.inner(body);
@@ -116,16 +110,14 @@ impl Launcher {
         if !compact {
             lines.push(Line::default());
         }
-        let mut selected = 0;
+        let selected;
         if let Some(role) = self.setup {
+            selected = lines.len() + self.field;
             lines.push(menu_line("Start session", self.field == 0));
             for (i, &id) in role.fields().iter().enumerate() {
                 let focused = self.field == i + 1;
                 let edit = self.editing.as_ref().filter(|_| focused);
                 let value = edit.unwrap_or(&self.values[id]);
-                if focused {
-                    selected = lines.len();
-                }
                 let suffix = if edit.is_some() { "▏" } else { "" };
                 let text =
                     format!("{:<16} {}{}", FIELDS[id].0, tail(value, inner.width.saturating_sub(23) as usize), suffix);
@@ -141,10 +133,8 @@ impl Launcher {
                 lines.push(Line::from(format!("   {hint}")).fg(MUTED));
             }
         } else {
+            selected = lines.len() + self.choice * if compact { 1 } else { 3 };
             for (i, (label, desc)) in MENU.iter().enumerate() {
-                if i == self.choice {
-                    selected = lines.len();
-                }
                 lines.push(menu_line(label, i == self.choice));
                 if !compact && !desc.is_empty() {
                     lines.push(Line::from(format!("     {desc}")).fg(MUTED));
@@ -173,12 +163,12 @@ impl Launcher {
         if interrupt(key) {
             return Some(Choice::Quit);
         }
-        if let Some(text) = self.editing.as_mut() {
+        if let (Some(role), Some(text)) = (self.setup, self.editing.as_mut()) {
             match key.code {
                 Esc => self.editing = None,
                 Enter => {
-                    let id = self.setup.unwrap().fields()[self.field - 1];
-                    self.values[id] = self.editing.take().unwrap();
+                    self.values[role.fields()[self.field - 1]] = std::mem::take(text);
+                    self.editing = None;
                 }
                 Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => text.clear(),
                 Char(c) if !c.is_control() && text.len() < 4096 => text.push(c),
@@ -222,40 +212,30 @@ async fn session(terminal: &mut DefaultTerminal, role: Role, peer: &Peer, port: 
     }
     let listener = TcpListener::bind((peer.bind, port)).await.context("Cannot start tracker")?;
     let addr = listener.local_addr()?;
-    let index = std::sync::Arc::new(tokio::sync::Mutex::new(tracker::Index::default()));
+    let tracker = tracker::Tracker::default();
     tokio::select! {
-        r=tracker::serve(listener,index.clone())=>r.map(|_|Exit::Home),
+        r=tracker.clone().run(listener)=>r.map(|_|Exit::Home),
         r=async {
             if role==Role::Host {peer.serve(Some(terminal)).await}
-            else {monitor(terminal,addr,&index).await}
+            else {monitor(terminal,addr,tracker).await}
         }=>r,
     }
 }
 
-async fn monitor(
-    terminal: &mut DefaultTerminal,
-    addr: SocketAddr,
-    index: &tokio::sync::Mutex<tracker::Index>,
-) -> Result<Exit> {
+async fn monitor(terminal: &mut DefaultTerminal, addr: SocketAddr, tracker: tracker::Tracker) -> Result<Exit> {
     let mut tick = interval(Duration::from_millis(50));
     let mut refresh = interval(Duration::from_secs(2));
     let mut rows = Vec::new();
     let mut offset = 0usize;
     loop {
         tokio::select! {
-            _=refresh.tick()=>rows=index.lock().await.summary(),
-            _=tick.tick()=>{
-                if !event::poll(Duration::ZERO)? {continue}
-                if let Some(k)=read_key()? {
-                    match k.code {
-                        Esc=>return Ok(Exit::Home),
-                        Char('q')=>return Ok(Exit::Quit),
-                        _ if interrupt(k)=>return Ok(Exit::Quit),
-                        Up=>offset=offset.saturating_sub(1),
-                        Down=>offset+=1,
-                        _=>{}
-                    }
-                }
+            _ = refresh.tick() => rows=tracker.summary().await,
+            event = next_event(&mut tick) => match event? {
+                Some(k) if interrupt(k) || k.code==Char('q')=>return Ok(Exit::Quit),
+                Some(k) if k.code==Esc=>return Ok(Exit::Home),
+                Some(k) if k.code==Up=>offset=offset.saturating_sub(1),
+                Some(k) if k.code==Down=>offset+=1,
+                _=>{}
             }
         }
         terminal.draw(|f| {
@@ -282,25 +262,12 @@ pub(super) async fn launch(terminal: &mut DefaultTerminal, mut initial: Option<P
     let mut home = Launcher::new(initial.as_ref());
     let mut tick = interval(Duration::from_millis(40));
     loop {
-        let result = if let Some(p) = initial.take() {
-            p.serve(Some(terminal)).await
+        let result = if let Some(peer) = initial.take() {
+            peer.serve(Some(terminal)).await
         } else {
             terminal.draw(|f| home.draw(f))?;
-            let role = loop {
-                tick.tick().await;
-                if !event::poll(Duration::ZERO)? {
-                    continue;
-                }
-                if let Some(k) = read_key()?
-                    && let Some(choice) = home.key(k)
-                {
-                    match choice {
-                        Choice::Quit => return Ok(()),
-                        Choice::Start(role) => break role,
-                    }
-                }
-                terminal.draw(|f| home.draw(f))?;
-            };
+            let Some(choice) = next_event(&mut tick).await?.and_then(|k| home.key(k)) else { continue };
+            let Choice::Start(role) = choice else { return Ok(()) };
             match home.config(role) {
                 Ok((peer, port)) => session(terminal, role, &peer, port).await,
                 Err(e) => Err(e),

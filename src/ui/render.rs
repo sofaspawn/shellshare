@@ -86,53 +86,41 @@ pub fn menu_line(text: &str, selected: bool) -> Line<'static> {
 }
 
 impl View {
-    pub fn actions(&self) -> Vec<(KeyCode, &'static str, &'static str)> {
-        use KeyCode::*;
+    // A disabled action has no key to dispatch. Rendering and input use the same list.
+    pub fn actions(&self) -> Vec<(Option<KeyCode>, &'static str, &'static str)> {
+        let idle = self.active.is_none();
+        let download = idle && !self.shared && !self.rows.is_empty();
         let switch = if self.shared { "Browse network" } else { "View shared files" };
         let mut items = vec![
-            (Tab, "Tab", switch),
-            (Char('/'), "/", "Filter by name"),
-            (Char('r'), "r", "Refresh files"),
-            (Char('u'), "u", "Share a file…"),
-            (Enter, "Enter", "Download selected"),
-            (Char('x'), "x", "Cancel transfer"),
-            (Char('i'), "i", "Session details"),
-            (Char('h'), "h", "End session & go home"),
-            (Char('q'), "q", "Quit Shellshare"),
+            (Some(Tab), "Tab", switch),
+            (Some(Char('/')), "/", "Filter by name"),
+            (Some(Char('r')), "r", "Refresh files"),
+            (idle.then_some(Char('u')), "u", "Share a file…"),
+            (download.then_some(Enter), "Enter", "Download selected"),
+            ((!idle).then_some(Char('x')), "x", "Cancel transfer"),
+            (Some(Char('i')), "i", "Session details"),
+            (Some(Char('h')), "h", "End session & go home"),
+            (Some(Char('q')), "q", "Quit Shellshare"),
         ];
         if !self.filter.is_empty() {
-            items.insert(2, (Esc, "Esc", "Clear filter"));
+            items.insert(2, (Some(Esc), "Esc", "Clear filter"));
         }
         items
-    }
-
-    pub fn disabled(&self, code: KeyCode) -> bool {
-        match code {
-            KeyCode::Enter => self.shared || self.active.is_some() || self.rows.is_empty(),
-            KeyCode::Char('u') => self.active.is_some(),
-            KeyCode::Char('x') => self.active.is_none(),
-            _ => false,
-        }
     }
 
     fn draw_menu(&self, f: &mut Frame, index: usize) {
         let actions = self.actions();
         let area = popup(f, 48, actions.len() as u16 + 5, "Actions");
         let [list, keys] = Layout::vertical([Min(1), Length(1)]).areas(area);
-
-        let lines = actions
-            .iter()
-            .enumerate()
-            .map(|(i, (code, key, label))| {
-                let text = format!("{key:<5} {label}");
-                if self.disabled(*code) {
-                    let line = menu_line(&text, false).fg(MUTED);
-                    if index == i { line.bg(BAR) } else { line }
-                } else {
-                    menu_line(&text, index == i)
-                }
-            })
-            .collect::<Vec<_>>();
+        let mut lines = Vec::with_capacity(actions.len());
+        for (i, (code, key, label)) in actions.into_iter().enumerate() {
+            let line = menu_line(&format!("{key:<5} {label}"), code.is_some() && i == index);
+            lines.push(match code {
+                None if i == index => line.fg(MUTED).bg(BAR),
+                None => line.fg(MUTED),
+                Some(_) => line,
+            });
+        }
         menu_window(f, list, lines, index);
         footer(f, keys, "↑↓ move   Enter run   Esc back");
     }
@@ -169,7 +157,7 @@ impl View {
                 "No matches · Esc clears filter"
             } else if self.shared {
                 "Press u to share a file"
-            } else if !self.error.is_empty() {
+            } else if !self.error().is_empty() {
                 "Waiting for tracker…"
             } else {
                 "No files yet · u to share"
@@ -179,13 +167,10 @@ impl View {
         }
         let height = list.height as usize;
         self.offset = self.offset.min(index).max((index + 1).saturating_sub(height)).min(count.saturating_sub(height));
-        for (i, file) in self.rows.iter().enumerate().skip(self.offset).take(height) {
+        let visible = self.rows.iter().enumerate().skip(self.offset);
+        for (area, (i, file)) in list.rows().zip(visible) {
             let number = if sources { self.catalog[file].len().to_string() } else { String::new() };
-            let y = list.y + (i - self.offset) as u16;
-            f.render_widget(
-                row(&file.name, &bytes(file.size), &number, i == index),
-                Rect::new(list.x, y, list.width, 1),
-            );
+            f.render_widget(row(&file.name, &bytes(file.size), &number, i == index), area);
         }
     }
 
@@ -221,7 +206,7 @@ impl View {
         let status_height = if area.height >= 15 { 3 } else { 1 };
         let [header, tabs, body, status, keys] =
             Layout::vertical([Length(1), Length(1), Min(4), Length(status_height), Length(1)]).areas(area);
-        let online = self.error.is_empty();
+        let online = self.error().is_empty();
         let mut brand = vec![
             " ⇄ Shellshare ".bg(ACCENT).fg(INK).bold(),
             if online { "  ● Online".fg(ACCENT) } else { "  ● Offline".fg(WARN) },
@@ -236,12 +221,9 @@ impl View {
             if active { name.fg(ACCENT).bold().underlined() } else { name.fg(MUTED) }
         };
         let tabs_line = if search || !self.filter.is_empty() {
-            Line::from(format!(
-                " Filter  {}{}",
-                tail(&self.filter, tabs.width.saturating_sub(11) as usize),
-                if search { "▏" } else { "" }
-            ))
-            .fg(WARN)
+            let text = tail(&self.filter, tabs.width.saturating_sub(11) as usize);
+            let cursor = if search { "▏" } else { "" };
+            Line::from(format!(" Filter  {text}{cursor}")).fg(WARN)
         } else {
             Line::from(vec![tab(" Network ", !self.shared), "   ".into(), tab(" Shared ", self.shared)])
         };
@@ -269,11 +251,8 @@ impl View {
                 bar,
             );
         } else {
-            let msg = if online || (extra == 0 && self.message != "Ready") {
-                self.message.as_str()
-            } else {
-                self.error.as_str()
-            };
+            let msg =
+                if online || (extra == 0 && self.message != "Ready") { self.message.as_str() } else { self.error() };
             f.render_widget(Line::from(format!(" {msg}")).fg(if online { ACCENT } else { WARN }), message);
             if !online {
                 f.render_widget(Line::from(format!(" {}", self.message)), bar);
@@ -292,12 +271,12 @@ impl View {
             self.rows.get(self.cursor).map_or(String::new(), |e| format!(" {} · {} bytes", e.name, e.size))
         };
         f.render_widget(Line::from(detail).fg(MUTED), info);
-        let help = match () {
+        let help = match area.width {
             _ if search => "Enter apply   Esc clear",
-            _ if area.width < 50 => "m Actions  ↑↓ move  Tab view",
+            0..50 => "m Actions  ↑↓ move  Tab view",
             _ if self.active.is_some() => "m Actions   x cancel   Tab view   q quit",
             _ if self.shared => "m Actions   u share file   Tab network   q quit",
-            _ if area.width < 72 => "m Actions  ↑↓ move  Enter download  u share",
+            50..72 => "m Actions  ↑↓ move  Enter download  u share",
             _ => "m Actions   ↑↓ move   Enter download   u share file   / filter   q quit",
         };
         footer(f, keys, help);
@@ -306,7 +285,7 @@ impl View {
                 let inner = popup(f, 68, 18, "Session details");
                 let [body, help] = Layout::vertical([Min(1), Length(1)]).areas(inner);
                 let sent = bytes(sent);
-                let status = if online { "Online" } else { &self.error };
+                let status = if online { "Online" } else { self.error() };
                 let fields =
                     self.fields("Shared folder").into_iter().chain([("Sent", sent.as_str()), ("Status", status)]);
                 let rows: Vec<_> = fields.flat_map(|(k, v)| [Line::from(k).fg(MUTED), Line::from(v)]).collect();

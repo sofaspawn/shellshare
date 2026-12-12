@@ -1,20 +1,27 @@
 use std::{
     net::SocketAddr,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 use unicode_width::UnicodeWidthStr;
 
-use KeyCode::*;
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, Event,
+    KeyCode::{self, *},
+    KeyEvent, KeyEventKind, KeyModifiers,
+};
 use ratatui::layout::Constraint::{Length, Min};
 use ratatui::{
     DefaultTerminal,
     prelude::*,
     widgets::{Block, BorderType, Clear, Gauge, Paragraph, Wrap},
 };
-use std::path::PathBuf;
-use tokio::{task::JoinHandle, time::interval};
+use tokio::{
+    sync::Notify,
+    task::JoinHandle,
+    time::{interval, sleep},
+};
 
 use crate::{
     Peer,
@@ -71,11 +78,11 @@ struct View {
     offset: usize,
     rows: Vec<Entry>,
     message: String,
-    error: String,
+    listing_error: String,
     active: Option<Transfer>,
     overlay: Overlay,
-    rescan: bool,
-    refresh: bool,
+    rescan: std::sync::Arc<Notify>,
+    refresh: std::sync::Arc<Notify>,
     share: String,
     downloads: String,
     tracker: String,
@@ -87,6 +94,13 @@ fn read_key() -> Result<Option<KeyEvent>> {
         Event::Key(k) if k.kind != KeyEventKind::Release => Some(k),
         _ => None,
     })
+}
+
+async fn next_event(tick: &mut tokio::time::Interval) -> Result<Option<KeyEvent>> {
+    while !event::poll(Duration::ZERO)? {
+        tick.tick().await;
+    }
+    read_key()
 }
 
 fn interrupt(k: KeyEvent) -> bool {
@@ -124,6 +138,10 @@ fn bytes(n: u64) -> String {
 }
 
 impl View {
+    fn error(&self) -> &str {
+        if self.listing_error.is_empty() { &self.local.error } else { &self.listing_error }
+    }
+
     // Cache filtered entries so progress redraws only format the visible window.
     fn rebuild(&mut self, reset: bool) {
         let matches = |f: &&Entry| self.filter.is_empty() || f.name.to_lowercase().contains(&self.filter);
@@ -167,7 +185,7 @@ impl View {
         }
         self.message = match (&mut d.task).await {
             Ok(Ok(())) if d.importing => {
-                self.rescan = true;
+                self.rescan.notify_one();
                 format!("Shared {}", d.file.name)
             }
             Ok(Ok(())) => format!("Saved {}", peer.downloads.join(&d.file.name).display()),
@@ -195,10 +213,8 @@ impl View {
                 };
                 return Ok(None);
             }
-            code = actions[i].0;
-            if self.disabled(code) {
-                return Ok(None);
-            }
+            let Some(action) = actions[i].0 else { return Ok(None) };
+            code = action;
             self.overlay = Files;
         }
         match (&mut self.overlay, code) {
@@ -246,8 +262,8 @@ impl View {
             }
             (Files, Char('u') | Enter) if self.active.is_none() => self.overlay = Picker(picker::Picker::open()),
             (Files, Char('r')) => {
-                self.rescan = true;
-                self.refresh = true;
+                self.rescan.notify_one();
+                self.refresh.notify_one();
                 self.message = "Refresh requested".into();
             }
             (Files, Char('/')) => self.overlay = Search,
@@ -294,42 +310,50 @@ pub async fn interact(terminal: &mut DefaultTerminal, peer: &Peer, addr: SocketA
         ..View::default()
     };
     let mut ticker = interval(Duration::from_millis(50));
-    let mut refresh = interval(Duration::from_secs(5));
-    let mut query = None;
-    let mut listing_error = String::new();
     app.local.error = "Connecting…".into();
-    let mut renew = interval(tracker::RENEW);
-    let mut announce = None;
+    let refresh = app.refresh.clone();
+    let rescan = app.rescan.clone();
+    // A pending refresh survives an in-flight request. Only one of each can run.
+    let list = async |mut list_timer: tokio::time::Interval| {
+        tokio::select! {
+            _ = refresh.notified() => list_timer.reset(),
+            _ = list_timer.tick() => {}
+        }
+        (list_timer, tracker::list(&peer.tracker).await)
+    };
+    let register = async || {
+        tokio::select! { _ = rescan.notified() => {}, _ = sleep(tracker::RENEW) => {} }
+        peer.register(addr).await
+    };
+    rescan.notify_one();
+    let mut list_next = std::pin::pin!(list(interval(Duration::from_secs(5))));
+    let mut register_next = std::pin::pin!(register());
     let mut last_sent = 0;
     let mut dirty = true;
     loop {
         tokio::select! {
-            _ = refresh.tick(), if query.is_none() => {
-                query = Some(Box::pin(tracker::list(&peer.tracker)));
-            }
-            result = async {query.as_mut().unwrap().await}, if query.is_some() => {
-                query = None;
+            (timer,result) = &mut list_next => {
+                list_next.set(list(timer));
                 match result {
                     Ok(entries) => {
-                        listing_error.clear();
-                        app.catalog = entries;
-                        if !app.shared { app.rebuild(false); }
+                        app.listing_error.clear();
+                        if app.catalog != entries {
+                            app.catalog = entries;
+                            if !app.shared { app.rebuild(false); }
+                        }
                     }
-                    Err(e) => listing_error = format!("Catalog stale · {e:#}"),
+                    Err(e) => app.listing_error = format!("Catalog stale · {e:#}"),
                 }
                 dirty = true;
             }
-            _=renew.tick(), if announce.is_none()=>announce=Some(Box::pin(peer.register(addr))),
-            next = async {announce.as_mut().unwrap().await}, if announce.is_some() => {
-                announce=None;
-                renew.reset();
+            next = &mut register_next => {
+                register_next.set(register());
                 if app.local != next {
                     app.local = next;
-                    if app.shared {app.rebuild(false);}
-                    refresh.reset_immediately();
-                    dirty=true;
+                    if app.shared { app.rebuild(false); }
+                    refresh.notify_one();
+                    dirty = true;
                 }
-
             }
             _ = ticker.tick() => {
                 if app.active.as_ref().is_some_and(|d| d.task.is_finished()) {
@@ -345,14 +369,8 @@ pub async fn interact(terminal: &mut DefaultTerminal, peer: &Peer, addr: SocketA
                         return Ok(exit)
                     }
                 }
-                if app.rescan && announce.is_none() {
-                    renew.reset_immediately();
-                    app.rescan=false;
-                }
-                if std::mem::take(&mut app.refresh) { refresh.reset_immediately(); }
                 if dirty || app.active.is_some() || last_sent != sent.bytes() {
                     last_sent = sent.bytes();
-                    app.error.clone_from(if listing_error.is_empty() {&app.local.error} else {&listing_error});
                     terminal.draw(|f|app.draw(f,last_sent))?;
                     dirty = false;
                 }
@@ -366,16 +384,18 @@ mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, buffer::Cell};
 
+    fn contains(terminal: &Terminal<TestBackend>, text: &str) -> bool {
+        let buf = terminal.backend().buffer();
+        buf.content()
+            .chunks(buf.area.width as usize)
+            .any(|row| row.iter().map(Cell::symbol).collect::<String>().contains(text))
+    }
+
     #[tokio::test]
     async fn menu_keyboard_and_compact_status() -> Result<()> {
-        use KeyCode::*;
-        let peer = Peer {
-            port: 0,
-            bind: "127.0.0.1".parse()?,
-            tracker: "127.0.0.1:8080".into(),
-            share: "files".into(),
-            downloads: "downloads".into(),
-            action: None,
+        use clap::Parser;
+        let Some(crate::Command::Peer(peer)) = crate::Cli::try_parse_from(["shellshare", "peer"])?.command else {
+            unreachable!()
         };
         let mut view = View { message: "Saved report".into(), ..View::default() };
         let mut terminal = Terminal::new(TestBackend::new(40, 12))?;
@@ -386,13 +406,7 @@ mod tests {
         assert!(view.shared);
         assert!(matches!(view.overlay, Overlay::Files));
         assert_eq!(view.filter, "q");
-        let buffer = terminal.backend().buffer();
-        assert!(
-            buffer
-                .content()
-                .chunks(40)
-                .any(|row| { row.iter().map(Cell::symbol).collect::<String>().contains("Saved report") })
-        );
+        assert!(contains(&terminal, "Saved report"));
         Ok(())
     }
 
@@ -411,13 +425,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(w, h))?;
             terminal.draw(|f| view.draw(f, 0))?;
             if w >= 34 {
-                let buffer = terminal.backend().buffer();
-                assert!(
-                    buffer
-                        .content()
-                        .chunks(w as usize)
-                        .any(|row| { row.iter().map(Cell::symbol).collect::<String>().contains("499") })
-                );
+                assert!(contains(&terminal, "499"));
             }
         }
         view.filter = "file 321".into();

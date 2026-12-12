@@ -27,7 +27,7 @@ async fn fragmented_frames_preserve_boundaries_and_reject_bad_lengths() -> Resul
 #[tokio::test]
 async fn large_catalog_register_list_leave() -> Result<()> {
     let (listener, addr) = listen().await;
-    tokio::spawn(tracker::run(listener));
+    tokio::spawn(tracker::Tracker::default().run(listener));
     let tracker = &addr.to_string();
     let files: Vec<_> = (0..1000).map(|size| Entry { name: format!("a|b,{size:04}"), size }).collect();
     for port in [5000, 5001] {

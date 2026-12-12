@@ -20,10 +20,10 @@ struct Listing {
 }
 
 #[derive(Default)]
-pub struct Index(BTreeMap<SocketAddr, Listing>);
+struct Index(BTreeMap<SocketAddr, Listing>);
 
 impl Index {
-    pub fn summary(&mut self) -> Vec<(SocketAddr, usize)> {
+    fn summary(&mut self) -> Vec<(SocketAddr, usize)> {
         self.expire(Instant::now());
         self.0.iter().map(|(&addr, v)| (addr, v.files.len())).collect()
     }
@@ -61,20 +61,25 @@ impl Index {
     }
 }
 
-pub async fn run(listener: TcpListener) -> Result<()> {
-    serve(listener, Default::default()).await
-}
+#[derive(Clone, Default)]
+pub struct Tracker(Arc<Mutex<Index>>);
 
-pub async fn serve(listener: TcpListener, index: Arc<Mutex<Index>>) -> Result<()> {
-    wire::serve(listener, move |mut stream, addr| {
-        let index = index.clone();
-        async move {
-            let req = wire::recv(&mut stream).await?;
-            let reply = index.lock().await.apply(addr, req, Instant::now());
-            wire::send(&mut stream, &reply).await
-        }
-    })
-    .await
+impl Tracker {
+    pub async fn summary(&self) -> Vec<(SocketAddr, usize)> {
+        self.0.lock().await.summary()
+    }
+
+    pub async fn run(self, listener: TcpListener) -> Result<()> {
+        wire::serve(listener, move |mut stream, addr| {
+            let tracker = self.clone();
+            async move {
+                let req = wire::recv(&mut stream).await?;
+                let reply = tracker.0.lock().await.apply(addr, req, Instant::now());
+                wire::send(&mut stream, &reply).await
+            }
+        })
+        .await
+    }
 }
 
 pub async fn update(tracker: &str, listener: SocketAddr, req: Request) -> Result<()> {

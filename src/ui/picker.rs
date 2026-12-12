@@ -32,14 +32,12 @@ impl Picker {
     }
 
     pub async fn update(&mut self) -> Result<bool> {
-        if self.loading.as_ref().is_some_and(|t| t.is_finished()) {
-            match self.loading.take().unwrap().await? {
-                Ok(next) => *self = next,
-                Err(e) => self.error = format!("Cannot read folder · {e}"),
-            }
-            return Ok(true);
+        let Some(task) = self.loading.take_if(|task| task.is_finished()) else { return Ok(false) };
+        match task.await? {
+            Ok(next) => *self = next,
+            Err(e) => self.error = format!("Cannot read folder · {e}"),
         }
-        Ok(false)
+        Ok(true)
     }
 
     pub fn key(&mut self, key: KeyCode) -> Pick {
