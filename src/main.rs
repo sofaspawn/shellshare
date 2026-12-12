@@ -1,412 +1,231 @@
-//main.rs
 mod tracker;
+mod transfer;
+mod ui;
+mod wire;
 
+use std::{
+    io::{IsTerminal, stdin, stdout},
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use std::fs;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::Path;
-use std::sync::Mutex;
-use std::thread;
-use std::time::Duration;
+use tokio::{
+    fs,
+    net::TcpListener,
+    sync::watch,
+    time::{sleep, timeout},
+};
 
-use colored::*;
+use crate::{
+    transfer::Progress,
+    wire::{Entry, Request},
+};
 
-// Global flag to track if file server is running
-static FILE_SERVER_RUNNING: Mutex<bool> = Mutex::new(false);
-
-/// CLI root
 #[derive(Parser)]
-#[command(name = "shellshare")]
-#[command(about = "CLI application to share files peer-to-peer", long_about = None)]
+#[command(
+    version,
+    about = "Share files directly between peers on a trusted network"
+)]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Command,
 }
 
 #[derive(Subcommand)]
-enum Commands {
-    /// Start the tracker
+enum Command {
+    /// Run the in-memory discovery service
     Tracker {
-        #[arg(short, long)]
-        port: String,
+        #[arg(short, long, default_value = "8080")]
+        port: u16,
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: IpAddr,
     },
+    /// Open the interactive peer (headless when redirected)
+    Peer(Peer),
+}
 
-    /// Start or interact with a peer
-    Peer {
-        #[arg(short, long)]
-        port: String,
-
-        #[arg(short, long)]
-        tracker: String,
-
-        #[command(subcommand)]
-        action: Option<PeerAction>,
-    },
+#[derive(clap::Args)]
+struct Peer {
+    /// Local listening port (0 selects a free port)
+    #[arg(short, long, default_value = "0")]
+    port: u16,
+    #[arg(long, default_value = "127.0.0.1")]
+    bind: IpAddr,
+    #[arg(short, long, default_value = "127.0.0.1:8080")]
+    tracker: String,
+    /// All supported files here are public to reachable peers
+    #[arg(long, default_value = "files")]
+    share: PathBuf,
+    #[arg(long, default_value = "downloads")]
+    downloads: PathBuf,
+    #[command(subcommand)]
+    action: Option<Action>,
 }
 
 #[derive(Subcommand)]
-enum PeerAction {
-    /// Upload a file to the network
-    Upload { file_path: String },
-    /// Download a file from the network
-    Download { file_name: String },
-    /// List available files
+enum Action {
+    /// Advertise and serve the shared directory without a TUI
+    Serve,
+    /// Copy a file into the share and keep serving
+    Upload { path: PathBuf },
+    /// Print names, byte counts and source counts
     List,
+    /// Save a file without overwriting an existing destination
+    Download {
+        name: String,
+        /// Select a size in bytes if names collide
+        #[arg(long)]
+        size: Option<u64>,
+    },
 }
 
-/// Check if a port is already in use
-fn is_port_in_use(port: &str) -> bool {
-    TcpStream::connect(format!("127.0.0.1:{}", port)).is_ok()
+#[derive(Default, PartialEq)]
+struct Status {
+    files: Vec<Entry>,
+    error: String,
 }
 
-/// Starts the peer file server
-fn start_file_server(port: &str) {
-    // Check if already running
+async fn shutdown() -> std::io::Result<()> {
+    #[cfg(unix)]
     {
-        let mut running = FILE_SERVER_RUNNING.lock().unwrap();
-        if *running {
-            return;
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            r = tokio::signal::ctrl_c() => r,
+            _ = term.recv() => Ok(()),
         }
-        *running = true;
     }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
 
-    let listener = match TcpListener::bind(format!("127.0.0.1:{}", port)) {
-        Ok(listener) => listener,
-        Err(e) => {
-            println!("Failed to bind to port {}: {}", port, e);
-            let mut running = FILE_SERVER_RUNNING.lock().unwrap();
-            *running = false;
-            return;
-        }
-    };
-    
-    println!("Peer file server listening on {}", port);
-
-    for stream in listener.incoming() {
-        if let Ok(stream) = stream {
-            thread::spawn(move || {
-                let mut stream = stream;
-                let mut buffer = [0; 1024]; // Increased buffer size
-                match stream.read(&mut buffer) {
-                    Ok(size) if size > 0 => {
-                        let msg = String::from_utf8_lossy(&buffer[..size]);
-                        println!("Received request: '{}'", msg.trim());
-                        
-                        let parts: Vec<&str> = msg.trim().split('|').collect();
-                        println!("Request parts: {:?}", parts);
-                        
-                        if parts.len() >= 2 && parts[0] == "GET" {
-                            let filename = parts[1].trim();
-                            let path = format!("files/{}", filename);
-                            
-                            println!("Attempting to serve file: {} from path: {}", filename, path);
-                            
-                            // Check if file exists first
-                            if !Path::new(&path).exists() {
-                                println!("File does not exist at path: {}", path);
-                                
-                                // List files in the directory for debugging
-                                match fs::read_dir("files") {
-                                    Ok(entries) => {
-                                        println!("Available files in 'files' directory:");
-                                        for entry in entries.flatten() {
-                                            if let Some(name) = entry.file_name().to_str() {
-                                                println!("  - {}", name);
-                                            }
-                                        }
-                                    }
-                                    Err(e) => println!("Could not read files directory: {}", e),
-                                }
-                                
-                                let _ = stream.write_all(b"ERROR: File not found");
-                                return;
-                            }
-                            
-                            match fs::read(&path) {
-                                Ok(data) => {
-                                    println!("Successfully read file {} ({} bytes)", filename, data.len());
-                                    match stream.write_all(&data) {
-                                        Ok(_) => println!("File {} sent successfully ({} bytes)", filename, data.len()),
-                                        Err(e) => println!("Error sending file {}: {}", filename, e),
-                                    }
-                                }
-                                Err(e) => {
-                                    println!("Error reading file {}: {}", filename, e);
-                                    let _ = stream.write_all(b"ERROR: Could not read file");
-                                }
-                            }
-                        } else {
-                            println!("Invalid request format. Expected 'GET|filename', got: '{}'", msg.trim());
-                            let _ = stream.write_all(b"ERROR: Invalid request format");
-                        }
-                    }
-                    Ok(_) => {
-                        println!("Received empty request");
-                    }
-                    Err(e) => {
-                        println!("Error reading from stream: {}", e);
+impl Peer {
+    async fn announce(
+        &self,
+        addr: SocketAddr,
+        status: watch::Sender<Status>,
+        interactive: bool,
+    ) -> Result<()> {
+        loop {
+            let mut next = Status::default();
+            match transfer::scan(&self.share).await {
+                Ok(files) => {
+                    let req = Request::Register {
+                        port: addr.port(),
+                        files: files.clone(),
+                    };
+                    next.files = files;
+                    if let Err(e) = tracker::update(&self.tracker, addr, req).await {
+                        next.error = format!("Registration failed · {e:#}");
                     }
                 }
-            });
+                Err(e) => next.error = format!("Scan failed · {e:#}"),
+            }
+            if *status.borrow() != next {
+                if !interactive {
+                    if next.error.is_empty() {
+                        eprintln!(
+                            "Registered {} files with {}",
+                            next.files.len(),
+                            self.tracker
+                        );
+                    } else {
+                        eprintln!("{}, retrying in 10s", next.error);
+                    }
+                }
+                status.send_replace(next);
+            }
+            sleep(tracker::RENEW).await;
         }
     }
-}
 
-/// Ensure file server is running and wait for it to be ready
-fn ensure_file_server_running(port: &str) {
-    let running = {
-        let guard = FILE_SERVER_RUNNING.lock().unwrap();
-        *guard
-    };
-
-    if !running {
-        let port_clone = port.to_string();
-        thread::spawn(move || start_file_server(&port_clone));
-        
-        // Wait for server to be ready
-        let mut attempts = 0;
-        while !is_port_in_use(port) && attempts < 50 {
-            thread::sleep(Duration::from_millis(100));
-            attempts += 1;
+    async fn run(self) -> Result<()> {
+        match &self.action {
+            Some(Action::List) => {
+                for (entry, addrs) in tracker::list(&self.tracker).await? {
+                    println!("{}\t{}\t{}", entry.name, entry.size, addrs.len());
+                }
+                return Ok(());
+            }
+            Some(Action::Download { name, size }) => {
+                let catalog = tracker::list(&self.tracker).await?;
+                let mut found = catalog
+                    .iter()
+                    .filter(|(f, _)| &f.name == name && size.is_none_or(|n| n == f.size));
+                let (entry, addrs) = found.next().context("file not found")?;
+                ensure!(
+                    found.next().is_none(),
+                    "multiple sizes available, specify --size"
+                );
+                let progress = Progress::default();
+                tokio::select! {
+                    result = transfer::download(&self.downloads,entry,addrs,&progress) => result?,
+                    _ = shutdown() => anyhow::bail!("download interrupted"),
+                }
+                println!(
+                    "Saved {} ({} bytes)",
+                    self.downloads.join(name).display(),
+                    entry.size
+                );
+                return Ok(());
+            }
+            _ => {}
         }
-        
-        if attempts >= 50 {
-            println!("Warning: File server may not have started properly");
-        } else {
-            println!("File server is ready on port {}", port);
-        }
-    }
-}
 
-/// Registers this peer and its files with the tracker
-fn register_with_tracker(peer_addr: &str, tracker_addr: &str) {
-    fs::create_dir_all("files").unwrap();
-    let files = fs::read_dir("files").unwrap();
-
-    let mut file_list = Vec::new();
-    for entry in files {
-        if let Ok(entry) = entry {
-            if let Some(name) = entry.file_name().to_str() {
-                file_list.push(name.to_string());
+        let listener = TcpListener::bind((self.bind, self.port))
+            .await
+            .context("binding peer")?;
+        let addr = listener.local_addr()?;
+        fs::create_dir_all(&self.share).await?;
+        if let Some(Action::Upload { path }) = &self.action {
+            tokio::select! {
+                result = transfer::import(path,&self.share) => result.context("import failed")?,
+                _ = shutdown() => anyhow::bail!("import interrupted"),
             }
         }
-    }
-
-    let msg = format!("REGISTER|{}|{}", peer_addr, file_list.join(","));
-    println!("Registering with tracker: {}", msg);
-    
-    if let Ok(mut stream) = TcpStream::connect(tracker_addr) {
-        let _ = stream.write_all(msg.as_bytes());
-        let mut buf = [0; 512];
-        let _ = stream.read(&mut buf);
-        println!("Registered with tracker successfully");
-    } else {
-        println!("Failed to connect to tracker at {}", tracker_addr);
-    }
-}
-
-/// Asks tracker for list of files
-fn list_files_from_tracker(tracker_addr: &str) {
-    if let Ok(mut tracker_stream) = TcpStream::connect(tracker_addr) {
-        if tracker_stream.write_all(b"LIST").is_err() {
-            println!("Failed to send LIST command to tracker.");
-            return;
+        let interactive = self.action.is_none() && stdin().is_terminal() && stdout().is_terminal();
+        if !interactive {
+            eprintln!("Serving {} on {addr}", self.share.display());
         }
-
-        let mut buf = [0; 4096];
-        let size = tracker_stream.read(&mut buf).unwrap_or(0);
-        let response = String::from_utf8_lossy(&buf[..size]);
-
-        if response.trim().is_empty() {
-            println!("No files available on the network.");
-        } else {
-            println!("Available files on network:\n{}", response);
-        }
-    } else {
-        println!("Failed to connect to tracker.");
+        let sent = Progress::default();
+        let (tx, rx) = watch::channel(Status {
+            error: "Connecting…".into(),
+            ..Status::default()
+        });
+        let result = tokio::select! {
+            r = transfer::run(listener,self.share.clone(),sent.clone()) => r,
+            r = self.announce(addr,tx,interactive) => r,
+            r = ui::run(&self,addr,rx,sent.clone()), if interactive => r,
+            r = shutdown() => r.map_err(Into::into),
+        };
+        let _ = timeout(
+            Duration::from_secs(1),
+            tracker::update(&self.tracker, addr, Request::Leave { port: addr.port() }),
+        )
+        .await;
+        result
     }
 }
 
-/// Downloads file from tracker and peers
-fn query_tracker_and_download(filename: &str, tracker_addr: &str) {
-    let query = format!("QUERY|{}", filename);
-    println!("Querying tracker for file: {}", filename);
-    
-    if let Ok(mut tracker_stream) = TcpStream::connect(tracker_addr) {
-        let _ = tracker_stream.write_all(query.as_bytes());
-
-        let mut buf = [0; 1024];
-        let size = tracker_stream.read(&mut buf).unwrap_or(0);
-        let response = String::from_utf8_lossy(&buf[..size]);
-
-        println!("Tracker response: '{}'", response.trim());
-
-        if response.trim() == "NOT_FOUND" {
-            println!("File not found in network.");
-            return;
-        }
-
-        let peers: Vec<&str> = response.trim().split(',').collect();
-        println!("Found {} peer(s) with file: {:?}", peers.len(), peers);
-        
-        for peer in peers {
-            println!("Trying to download from peer: {}", peer);
-            
-            match TcpStream::connect(peer) {
-                Ok(mut peer_stream) => {
-                    let request = format!("GET|{}", filename);
-                    println!("Sending request: '{}'", request);
-                    
-                    match peer_stream.write_all(request.as_bytes()) {
-                        Ok(_) => {
-                            println!("Request sent successfully");
-                            
-                            let mut file_buf = Vec::new();
-                            match peer_stream.read_to_end(&mut file_buf) {
-                                Ok(bytes_read) => {
-                                    println!("Received {} bytes from peer", bytes_read);
-                                    
-                                    // Check if response is an error message
-                                    let response_str = String::from_utf8_lossy(&file_buf);
-                                    if response_str.starts_with("ERROR") {
-                                        println!("Peer returned error: {}", response_str);
-                                        continue;
-                                    }
-                                    
-                                    if bytes_read > 0 && file_buf != b"ERROR" {
-                                        fs::create_dir_all("downloads").unwrap();
-                                        match fs::write(format!("downloads/{}", filename), &file_buf) {
-                                            Ok(_) => {
-                                                println!("Successfully downloaded {} ({} bytes) from {}", 
-                                                    filename, bytes_read, peer);
-                                                return;
-                                            }
-                                            Err(e) => {
-                                                println!("Error writing file: {}", e);
-                                            }
-                                        }
-                                    } else {
-                                        println!("Peer {} returned empty response", peer);
-                                    }
-                                }
-                                Err(e) => {
-                                    println!("Error reading from peer {}: {}", peer, e);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            println!("Error sending request to peer {}: {}", peer, e);
-                        }
-                    }
-                }
-                Err(e) => {
-                    println!("Failed to connect to peer {}: {}", peer, e);
-                }
+#[tokio::main]
+async fn main() -> Result<()> {
+    match Cli::parse().command {
+        Command::Tracker { bind, port } => {
+            let listener = TcpListener::bind((bind, port))
+                .await
+                .context("binding tracker")?;
+            eprintln!("Tracker listening on {}", listener.local_addr()?);
+            tokio::select! {
+                r = tracker::run(listener) => r,
+                r = shutdown() => Ok(r?),
             }
         }
-
-        println!("Failed to download from all peers.");
-    } else {
-        println!("Failed to connect to tracker at {}", tracker_addr);
+        Command::Peer(peer) => peer.run().await,
     }
 }
 
-/// Upload file locally then register with tracker
-fn upload_file(file_path: &str, tracker_addr: &str, peer_addr: &str, port: &str) {
-    let path = Path::new(file_path);
-    if !path.exists() {
-        println!("File {} does not exist!", file_path);
-        return;
-    }
-
-    fs::create_dir_all("files").unwrap();
-    let filename = path.file_name().unwrap().to_string_lossy().to_string();
-    let dest = format!("files/{}", filename);
-
-    if let Err(e) = fs::copy(file_path, &dest) {
-        println!("Failed to copy file: {}", e);
-        return;
-    }
-
-    println!("Uploaded {} to local peer storage.", filename);
-
-    // Ensure file server is running and ready
-    ensure_file_server_running(port);
-    
-    // Register with tracker
-    register_with_tracker(peer_addr, tracker_addr);
-}
-
-fn print_ascii_logo() {
-    match fs::read_to_string("logo-ascii.txt") {
-        Ok(logo) => {
-            for (i, line) in logo.lines().enumerate() {
-                let color = match i % 5 {
-                    0 => line.bright_red(),
-                    1 => line.red(),
-                    2 => line.magenta(),
-                    3 => line.bright_magenta(),
-                    _ => line.purple(),
-                };
-                println!("{}", color.bold());
-            }
-        }
-        Err(_) => {
-            println!(
-                "{}",
-                "ShellShare - Peer-to-Peer File Sharing"
-                    .bright_magenta()
-                    .bold()
-            );
-        }
-    }
-}
-
-fn main() {
-    print_ascii_logo();
-    let cli = Cli::parse();
-
-    match cli.command {
-        Commands::Tracker { port } => {
-            tracker::start_tracker(&port);
-        }
-        Commands::Peer {
-            port,
-            tracker,
-            action,
-        } => {
-            let peer_addr = format!("127.0.0.1:{}", port);
-
-            match action {
-                Some(PeerAction::List) => list_files_from_tracker(&tracker),
-                Some(PeerAction::Download { file_name }) => {
-                    query_tracker_and_download(&file_name, &tracker)
-                }
-                Some(PeerAction::Upload { file_path }) => {
-                    upload_file(&file_path, &tracker, &peer_addr, &port);
-                    
-                    // Keep server running after upload for demo purposes
-                    println!("Upload complete. Keeping server running for file sharing...");
-                    println!("Press Ctrl+C to stop the server.");
-                    loop {
-                        thread::sleep(Duration::from_secs(60));
-                    }
-                }
-                None => {
-                    // Start file server and register with tracker
-                    ensure_file_server_running(&port);
-                    register_with_tracker(&peer_addr, &tracker);
-                    
-                    println!(
-                        "Peer running. Listening on {} and connected to tracker {}",
-                        port, tracker
-                    );
-                    loop {
-                        thread::sleep(Duration::from_secs(60));
-                    }
-                }
-            }
-        }
-    }
-}
+#[cfg(test)]
+mod tests;

@@ -1,92 +1,150 @@
-// tracker.rs
-use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-type FileIndex = Arc<Mutex<HashMap<String, Vec<String>>>>;
+use anyhow::{Result, bail, ensure};
+use tokio::{net::TcpListener, sync::Mutex};
 
-fn handle_client(mut stream: TcpStream, index: FileIndex) {
-    let mut buffer = [0; 1024];
-    if let Ok(size) = stream.read(&mut buffer) {
-        let msg = String::from_utf8_lossy(&buffer[..size]);
-        let parts: Vec<&str> = msg.trim().split('|').collect();
+use crate::wire::{self, Entry, Peer, Reply, Request, valid};
 
-        match parts[0] {
-            "REGISTER" => {
-                if parts.len() < 3 {
-                    let _ = stream.write_all(b"INVALID_REGISTER");
-                    return;
+const LEASE: Duration = Duration::from_secs(35);
+pub const RENEW: Duration = Duration::from_secs(10);
+
+struct Listing {
+    updated: Instant,
+    files: Vec<Entry>,
+    cost: usize,
+}
+
+#[derive(Default)]
+struct Index(BTreeMap<SocketAddr, Listing>);
+
+impl Index {
+    fn apply(&mut self, mut addr: SocketAddr, req: Request, now: Instant) -> Reply {
+        self.0.retain(|_, v| now.duration_since(v.updated) < LEASE);
+        match req {
+            Request::Register { port, files } => {
+                addr.set_port(port);
+                if port == 0 || files.iter().any(|f| !valid(&f.name)) {
+                    return Reply::Error("invalid registration".into());
                 }
-                let peer = parts[1].to_string();
-                let files: Vec<String> = parts[2]
-                    .split(',')
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.trim().to_string())
-                    .collect();
-
-                let mut idx = index.lock().unwrap();
-
-                // Clean old peer entries before adding fresh ones
-                for peers in idx.values_mut() {
-                    peers.retain(|p| p != &peer);
+                // Allow for escaped names, address, JSON punctuation and integer fields.
+                let cost = 128 + files.iter().map(|f| 48 + 2 * f.name.len()).sum::<usize>();
+                let used: usize = self
+                    .0
+                    .iter()
+                    .filter(|(a, _)| **a != addr)
+                    .map(|(_, v)| v.cost)
+                    .sum();
+                if used + cost > wire::FRAME - 128 {
+                    return Reply::Error("tracker catalog full".into());
                 }
-
-                // Insert updated files
-                for file in files {
-                    let entry = idx.entry(file).or_default();
-                    if !entry.contains(&peer) {
-                        entry.push(peer.clone());
-                    }
-                }
-
-                let _ = stream.write_all(b"OK");
+                self.0.insert(
+                    addr,
+                    Listing {
+                        updated: now,
+                        files,
+                        cost,
+                    },
+                );
+                Reply::Ok
             }
-
-            "QUERY" => {
-                if parts.len() < 2 {
-                    let _ = stream.write_all(b"INVALID_QUERY");
-                    return;
-                }
-                let filename = parts[1].trim();
-                let idx = index.lock().unwrap();
-                if let Some(peers) = idx.get(filename) {
-                    let response = peers.join(",");
-                    let _ = stream.write_all(response.as_bytes());
-                } else {
-                    let _ = stream.write_all(b"NOT_FOUND");
-                }
+            Request::Leave { port } => {
+                addr.set_port(port);
+                self.0.remove(&addr);
+                Reply::Ok
             }
-
-            "LIST" => {
-                let idx = index.lock().unwrap();
-                if idx.is_empty() {
-                    let _ = stream.write_all(b"");
-                } else {
-                    let files: Vec<String> = idx.keys().cloned().collect();
-                    let response = files.join("\n");
-                    let _ = stream.write_all(response.as_bytes());
-                }
-            }
-
-            _ => {
-                let _ = stream.write_all(b"UNKNOWN_COMMAND");
-            }
+            Request::List => Reply::Catalog(
+                self.0
+                    .iter()
+                    .map(|(&addr, v)| Peer {
+                        addr,
+                        files: v.files.clone(),
+                    })
+                    .collect(),
+            ),
+            _ => Reply::Error("expected tracker request".into()),
         }
     }
 }
 
-pub fn start_tracker(port: &str) {
-    let listener = TcpListener::bind(format!("127.0.0.1:{}", port)).unwrap();
-    println!("Tracker running on port {}", port);
-
-    let index: FileIndex = Arc::new(Mutex::new(HashMap::new()));
-
-    for stream in listener.incoming() {
-        if let Ok(stream) = stream {
-            let idx = Arc::clone(&index);
-            thread::spawn(move || handle_client(stream, idx));
+pub async fn run(listener: TcpListener) -> Result<()> {
+    let index = Arc::new(Mutex::new(Index::default()));
+    wire::serve(listener, move |mut stream, addr| {
+        let index = index.clone();
+        async move {
+            let req = wire::recv(&mut stream).await?;
+            let reply = index.lock().await.apply(addr, req, Instant::now());
+            wire::send(&mut stream, &reply).await
         }
+    })
+    .await
+}
+
+pub async fn update(tracker: &str, listener: SocketAddr, req: Request) -> Result<()> {
+    let mut stream = wire::connect(tracker).await?;
+    let route = stream.local_addr()?.ip();
+    ensure!(
+        listener.ip() == route
+            || (listener.ip().is_unspecified() && listener.is_ipv4() == route.is_ipv4()),
+        "tracker route uses {route}, choose a matching --bind address"
+    );
+    ensure!(
+        matches!(wire::exchange(&mut stream, req).await?, Reply::Ok),
+        "expected tracker acknowledgement"
+    );
+    Ok(())
+}
+
+pub type Catalog = BTreeMap<Entry, Vec<SocketAddr>>;
+
+pub async fn list(tracker: &str) -> Result<Catalog> {
+    let (_, Reply::Catalog(peers)) = wire::request(tracker, Request::List).await? else {
+        bail!("expected tracker catalog")
+    };
+    let mut catalog = Catalog::new();
+    for peer in peers {
+        for file in peer.files {
+            ensure!(valid(&file.name), "invalid name in catalog");
+            catalog.entry(file).or_default().push(peer.addr);
+        }
+    }
+    for sources in catalog.values_mut() {
+        sources.sort_unstable();
+        sources.dedup();
+    }
+    Ok(catalog)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registrations_replace_renew_and_expire() {
+        let mut index = Index::default();
+        let addr = "192.0.2.1:23000".parse().unwrap();
+        let now = Instant::now();
+        let register = |name: &str| Request::Register {
+            port: 5000,
+            files: vec![Entry {
+                name: name.into(),
+                size: 10,
+            }],
+        };
+        index.apply(addr, register("old"), now);
+        index.apply(addr, register("new"), now + RENEW);
+        let Reply::Catalog(peers) = index.apply(addr, Request::List, now + LEASE) else {
+            panic!()
+        };
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].addr.to_string(), "192.0.2.1:5000");
+        assert_eq!(peers[0].files.len(), 1);
+        assert_eq!(peers[0].files[0].name, "new");
+        index.apply(addr, Request::List, now + RENEW + LEASE);
+        assert!(index.0.is_empty());
     }
 }
