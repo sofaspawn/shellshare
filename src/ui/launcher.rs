@@ -420,3 +420,45 @@ pub(super) async fn launch(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use KeyCode::*;
+
+    fn press(app: &mut Launcher, code: KeyCode) -> Option<Choice> {
+        app.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn edit_validate_and_cancel_session_settings() {
+        let mut app = Launcher::new(None);
+        for key in [Enter, Down, Down, Enter] {
+            press(&mut app, key);
+        }
+        app.key(KeyEvent::new(Char('u'), KeyModifiers::CONTROL));
+        press(&mut app, Char('0'));
+        press(&mut app, Enter);
+        assert!(app.config(Role::Host).is_err());
+        press(&mut app, Enter);
+        press(&mut app, Backspace);
+        for c in "9090".chars() {
+            press(&mut app, Char(c));
+        }
+        for key in [Enter, Enter, Backspace, Esc, Home] {
+            press(&mut app, key);
+        }
+        assert!(matches!(
+            press(&mut app, Enter),
+            Some(Choice::Start(Role::Host))
+        ));
+        assert_eq!(app.config(Role::Host).unwrap().0.tracker, "127.0.0.1:9090");
+        for key in [Esc, Down, Enter] {
+            press(&mut app, key);
+        }
+        assert!(matches!(
+            press(&mut app, Enter),
+            Some(Choice::Start(Role::Join))
+        ));
+    }
+}

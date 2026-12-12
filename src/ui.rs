@@ -405,6 +405,47 @@ mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, buffer::Cell};
 
+    #[tokio::test]
+    async fn menu_keyboard_and_compact_status() -> Result<()> {
+        use KeyCode::*;
+        let peer = Peer {
+            port: 0,
+            bind: "127.0.0.1".parse()?,
+            tracker: "127.0.0.1:8080".into(),
+            share: "files".into(),
+            downloads: "downloads".into(),
+            action: None,
+        };
+        let mut view = View {
+            message: "Saved report".into(),
+            ..View::default()
+        };
+        let mut refresh = interval(Duration::from_secs(5));
+        let rescan = tokio::sync::Notify::new();
+        let mut terminal = Terminal::new(TestBackend::new(40, 12))?;
+        for key in [Char('m'), Enter, Char('m'), Down, Enter, Char('q'), Enter] {
+            view.key(
+                KeyEvent::new(key, KeyModifiers::NONE),
+                &peer,
+                &mut refresh,
+                &rescan,
+            )
+            .await?;
+            terminal.draw(|f| view.draw(f, 0))?;
+        }
+        assert!(view.shared);
+        assert!(!view.search);
+        assert_eq!(view.filter, "q");
+        let buffer = terminal.backend().buffer();
+        assert!(buffer.content().chunks(40).any(|row| {
+            row.iter()
+                .map(Cell::symbol)
+                .collect::<String>()
+                .contains("Saved report")
+        }));
+        Ok(())
+    }
+
     #[test]
     fn filtering_refresh_and_small_terminals() -> Result<()> {
         let mut view = View::default();

@@ -23,62 +23,61 @@ For a local build, run `cargo build --release --locked` and use
 `./target/release/shellshare` in place of `shellshare`. The interactive mode
 needs a terminal with raw mode and alternate-screen support.
 
-## Try a transfer
+## Start in the terminal
 
-Run each block in a separate terminal on the same machine. Start in the same
-working directory and use fresh directories for this example.
+Run `shellshare` without arguments. Use ↑ and ↓ to select an item and Enter
+to open it. Esc returns to the previous screen.
 
-1. Start the tracker on `127.0.0.1:8080`.
+- **Host a network** starts a tracker and a sharing peer together.
+- **Join a network** connects to an existing tracker and starts a sharing peer.
+- **Run a tracker** provides discovery only. Its screen lists registered
+  peers and file counts. Esc stops the tracker and returns home.
 
-   ```sh
-   shellshare tracker
-   ```
+Select a field and press Enter to edit it. Ctrl+U clears the value, Enter
+saves the edit and Esc discards it. Select **Start session** to apply the
+settings. Settings last for this invocation. For a LAN, set **Bind IP** to
+the local LAN address on each machine. Joining peers also need the host's
+tracker address and port.
 
-2. Create a file and keep the sender running.
+### Try a transfer
 
-   ```sh
-   mkdir sender
-   printf 'hello from shellshare\n' > sender/hello.txt
-   shellshare peer --share sender serve
-   ```
+1. Start `shellshare`, choose **Host a network** and start the session with
+   the defaults. Keep this terminal open.
+2. Press **m** to open **Actions** and choose **Share a file**. Browse with
+   ↑ and ↓, Enter to open a folder or select a file, and ← to go up. Confirm
+   the file to copy it into the shared folder.
+3. Run `shellshare` in a second terminal in a different working directory.
+   Choose **Join a network** and start with the defaults. Both peers are
+   now using the same loopback tracker.
+4. Select the file on the **Network** tab and press Enter. Check the saved
+   path in the status line. The default destination is `downloads/`.
 
-3. Open the receiver. Select `hello.txt` and press Enter. The destination is
-   `received/hello.txt`.
+### Session controls
 
-   ```sh
-   shellshare peer --share receiver --downloads received
-   ```
-
-For a scripted receiver, use these commands in place of step 3.
-
-```sh
-shellshare peer list
-shellshare peer --downloads received download hello.txt
-cmp sender/hello.txt received/hello.txt
-```
-
-Stop the sender and tracker with Ctrl+C. Quitting a sender interrupts any
-transfers it is serving.
-
-## Interactive controls
+Open **Actions** with **m** or F1. Use ↑ and ↓ to highlight an action and
+Enter to run it. Unavailable actions are dimmed. Shortcuts also work directly
+from the file list.
 
 | Key | Action |
 | --- | --- |
 | ↑ / ↓ or k / j | Move the selection |
 | Home / End | Jump to the first or last row |
-| Tab | Switch between the network catalog and local share |
-| / | Type a case-insensitive filename filter |
-| Enter | Apply a filter, or download the selected network file |
-| Esc | Clear the filter |
-| r | Request a catalog refresh |
-| x | Cancel the active download |
-| q or Ctrl+C | Quit (Ctrl+C also works during filtering) |
+| Tab or ← / → | Switch between Network and Shared |
+| / | Filter by filename, ignoring case |
+| Enter | Apply a filter, download a network file or open the picker from Shared |
+| Esc | Clear a filter, close a dialog or open Actions from the file list |
+| u | Browse for a file to share |
+| r | Rescan the share and refresh the catalog |
+| i | Show session addresses, folders and status |
+| x | Cancel the active download or import |
+| h | End the session and return home |
+| q | Quit from the file list or home screen |
 
-Network rows show filename, size and source count. The network includes your
-own listings. The header shows the listening address, tracker and cumulative
-payload bytes sent. During a download, the progress bar shows bytes received
-and average rate. There is one foreground download per TUI. Serving and catalog
-refreshes continue in the background.
+The network catalog includes your own listings. Wider screens show a session
+panel with details about the selected file. One foreground transfer runs at a
+time. Serving and discovery continue in the background. Leaving a session
+stops its listener and interrupts transfers it is serving. Ctrl+C exits
+immediately.
 
 ## Command-line use
 
