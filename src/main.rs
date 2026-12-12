@@ -176,7 +176,7 @@ impl Peer {
             _ => {}
         }
 
-        self.serve(None).await.map(|_|())
+        self.serve(None).await.map(|_| ())
     }
 
     async fn serve(&self, terminal: Option<&mut ratatui::DefaultTerminal>) -> Result<ui::Exit> {
@@ -206,7 +206,7 @@ impl Peer {
             r = transfer::run(listener,self.share.clone(),sent.clone()) => r.map(|_|ui::Exit::Quit),
             r = self.announce(addr,tx,interactive,&rescan) => r.map(|_|ui::Exit::Quit),
             r = async {ui::interact(terminal.unwrap(),self,addr,rx,sent.clone(),&rescan).await}, if interactive => r,
-            r = shutdown() => r.map(|_|ui::Exit::Quit),
+            r = shutdown() => r.map(|_|ui::Exit::Quit).map_err(Into::into),
         };
         let _ = timeout(
             Duration::from_secs(1),
@@ -230,12 +230,19 @@ async fn main() -> Result<()> {
                 r = shutdown() => Ok(r?),
             }
         }
-        Some(Command::Peer(peer)) if peer.action.is_none() && stdin().is_terminal() && stdout().is_terminal() => ui::run(Some(peer)).await,
+        Some(Command::Peer(peer))
+            if peer.action.is_none() && stdin().is_terminal() && stdout().is_terminal() =>
+        {
+            ui::run(Some(peer)).await
+        }
         Some(Command::Peer(peer)) => peer.run().await,
         None => {
-            ensure!(stdin().is_terminal() && stdout().is_terminal(), "interactive mode needs a terminal; use peer serve or tracker for headless operation");
+            ensure!(
+                stdin().is_terminal() && stdout().is_terminal(),
+                "interactive mode needs a terminal; use peer serve or tracker for headless operation"
+            );
             ui::run(None).await
-        },
+        }
     }
 }
 
