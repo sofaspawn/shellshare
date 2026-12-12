@@ -144,7 +144,7 @@ async fn publish(file: File, temp: tempfile::TempPath, dest: &Path) -> Result<()
     Ok(())
 }
 
-pub async fn import(source: &Path, root: &Path) -> Result<()> {
+pub async fn import(source: &Path, root: &Path, progress: &Progress) -> Result<()> {
     let name = source
         .file_name()
         .and_then(|s| s.to_str())
@@ -158,7 +158,7 @@ pub async fn import(source: &Path, root: &Path) -> Result<()> {
         return Ok(());
     }
     let (mut output, temp) = stage(root).await?;
-    copy_exact(input, &mut output, size, &Progress::default()).await?;
+    copy_exact(input, &mut output, size, progress).await?;
     publish(output, temp, &dest).await
 }
 

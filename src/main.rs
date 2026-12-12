@@ -31,7 +31,7 @@ use crate::{
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -47,7 +47,7 @@ enum Command {
     Peer(Peer),
 }
 
-#[derive(clap::Args)]
+#[derive(clap::Args, Clone)]
 struct Peer {
     /// Local listening port (0 selects a free port)
     #[arg(short, long, default_value = "0")]
@@ -65,7 +65,7 @@ struct Peer {
     action: Option<Action>,
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Clone)]
 enum Action {
     /// Advertise and serve the shared directory without a TUI
     Serve,
@@ -108,6 +108,7 @@ impl Peer {
         addr: SocketAddr,
         status: watch::Sender<Status>,
         interactive: bool,
+        rescan: &tokio::sync::Notify,
     ) -> Result<()> {
         loop {
             let mut next = Status::default();
@@ -138,7 +139,7 @@ impl Peer {
                 }
                 status.send_replace(next);
             }
-            sleep(tracker::RENEW).await;
+            tokio::select! { _ = sleep(tracker::RENEW) => {}, _ = rescan.notified() => {} }
         }
     }
 
@@ -175,18 +176,24 @@ impl Peer {
             _ => {}
         }
 
+        self.serve(None).await.map(|_|())
+    }
+
+    async fn serve(&self, terminal: Option<&mut ratatui::DefaultTerminal>) -> Result<ui::Exit> {
         let listener = TcpListener::bind((self.bind, self.port))
             .await
             .context("binding peer")?;
         let addr = listener.local_addr()?;
         fs::create_dir_all(&self.share).await?;
         if let Some(Action::Upload { path }) = &self.action {
+            let progress = Progress::default();
             tokio::select! {
-                result = transfer::import(path,&self.share) => result.context("import failed")?,
+                result = transfer::import(path,&self.share,&progress) => result.context("import failed")?,
                 _ = shutdown() => anyhow::bail!("import interrupted"),
             }
         }
-        let interactive = self.action.is_none() && stdin().is_terminal() && stdout().is_terminal();
+        let interactive = terminal.is_some();
+        let rescan = tokio::sync::Notify::new();
         if !interactive {
             eprintln!("Serving {} on {addr}", self.share.display());
         }
@@ -196,10 +203,10 @@ impl Peer {
             ..Status::default()
         });
         let result = tokio::select! {
-            r = transfer::run(listener,self.share.clone(),sent.clone()) => r,
-            r = self.announce(addr,tx,interactive) => r,
-            r = ui::run(&self,addr,rx,sent.clone()), if interactive => r,
-            r = shutdown() => r.map_err(Into::into),
+            r = transfer::run(listener,self.share.clone(),sent.clone()) => r.map(|_|ui::Exit::Quit),
+            r = self.announce(addr,tx,interactive,&rescan) => r.map(|_|ui::Exit::Quit),
+            r = async {ui::interact(terminal.unwrap(),self,addr,rx,sent.clone(),&rescan).await}, if interactive => r,
+            r = shutdown() => r.map(|_|ui::Exit::Quit),
         };
         let _ = timeout(
             Duration::from_secs(1),
@@ -213,7 +220,7 @@ impl Peer {
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Tracker { bind, port } => {
+        Some(Command::Tracker { bind, port }) => {
             let listener = TcpListener::bind((bind, port))
                 .await
                 .context("binding tracker")?;
@@ -223,7 +230,12 @@ async fn main() -> Result<()> {
                 r = shutdown() => Ok(r?),
             }
         }
-        Command::Peer(peer) => peer.run().await,
+        Some(Command::Peer(peer)) if peer.action.is_none() && stdin().is_terminal() && stdout().is_terminal() => ui::run(Some(peer)).await,
+        Some(Command::Peer(peer)) => peer.run().await,
+        None => {
+            ensure!(stdin().is_terminal() && stdout().is_terminal(), "interactive mode needs a terminal; use peer serve or tracker for headless operation");
+            ui::run(None).await
+        },
     }
 }
 

@@ -101,10 +101,15 @@ pub async fn update(tracker: &str, listener: SocketAddr, req: Request) -> Result
 
 pub type Catalog = BTreeMap<Entry, Vec<SocketAddr>>;
 
-pub async fn list(tracker: &str) -> Result<Catalog> {
+pub async fn peers(tracker: &str) -> Result<Vec<Peer>> {
     let (_, Reply::Catalog(peers)) = wire::request(tracker, Request::List).await? else {
         bail!("expected tracker catalog")
     };
+    Ok(peers)
+}
+
+pub async fn list(tracker: &str) -> Result<Catalog> {
+    let peers = peers(tracker).await?;
     let mut catalog = Catalog::new();
     for peer in peers {
         for file in peer.files {
