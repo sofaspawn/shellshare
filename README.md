@@ -4,6 +4,8 @@ Shellshare is a Rust terminal application for exchanging files on a trusted
 network. A tracker keeps a short-lived catalog of filenames, sizes and peer
 addresses. File data travels directly between peers over TCP.
 
+![Shellshare downloading a file with the network catalog, peer details and progress bar visible](docs/screenshots/transfer.png)
+
 **Use a trusted network.** Connections are plaintext and unauthenticated.
 Anyone who can reach a peer can request supported files in its share directory,
 including hidden files, even while the tracker is offline. Use a dedicated
@@ -27,6 +29,8 @@ needs a terminal with raw mode and alternate-screen support.
 
 Run `shellshare` without arguments. Use ↑ and ↓ to select an item and Enter
 to open it. Esc returns to the previous screen.
+
+![Shellshare home screen with Join a network selected](docs/screenshots/home.png)
 
 - **Host a network** starts a tracker and a sharing peer together.
 - **Join a network** connects to an existing tracker and starts a sharing peer.
@@ -57,6 +61,8 @@ tracker address and port.
 Open **Actions** with **m** or F1. Use ↑ and ↓ to highlight an action and
 Enter to run it. Unavailable actions are dimmed. Shortcuts also work directly
 from the file list.
+
+![Actions menu with Share a file selected and keyboard shortcuts listed](docs/screenshots/actions.png)
 
 | Key | Action |
 | --- | --- |
