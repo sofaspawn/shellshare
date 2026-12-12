@@ -4,14 +4,21 @@ use std::{
 };
 use unicode_width::UnicodeWidthStr;
 
+use KeyCode::*;
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::Constraint::{Length, Min};
 use ratatui::{
     DefaultTerminal,
     prelude::*,
-    widgets::{Block, BorderType, Clear, Gauge, ListState, Paragraph, Wrap},
+    widgets::{Block, BorderType, Clear, Gauge, Paragraph, Wrap},
 };
-use tokio::{sync::watch, task::JoinHandle, time::interval};
+use std::path::PathBuf;
+use tokio::{
+    sync::{Notify, watch},
+    task::JoinHandle,
+    time::{Interval, interval},
+};
 
 use crate::{
     Peer, Status,
@@ -26,9 +33,22 @@ mod render;
 use picker::{Pick, Picker};
 use render::*;
 
+#[derive(Clone, Copy)]
 pub enum Exit {
     Home,
     Quit,
+}
+
+// Only one foreground interaction can own keyboard input at a time.
+#[derive(Default)]
+enum Overlay {
+    #[default]
+    Files,
+    Search,
+    Actions(usize),
+    Details(usize),
+    Picker(Picker),
+    Confirm(Exit),
 }
 
 struct Transfer {
@@ -50,33 +70,55 @@ struct View {
     catalog: Catalog,
     local: Vec<Entry>,
     shared: bool,
-    search: bool,
     filter: String,
-    selected: ListState,
+    cursor: usize,
+    offset: usize,
     rows: Vec<Entry>,
     message: String,
     error: String,
     active: Option<Transfer>,
-    menu: Option<usize>,
-    picker: Option<Picker>,
+    overlay: Overlay,
     share: String,
     downloads: String,
     tracker: String,
     peer: String,
-    confirming: Option<Exit>,
-    show_details: bool,
-    details_scroll: usize,
+}
+
+fn read_key() -> Result<Option<KeyEvent>> {
+    Ok(match event::read()? {
+        Event::Key(k) if k.kind != KeyEventKind::Release => Some(k),
+        _ => None,
+    })
+}
+
+fn interrupt(k: KeyEvent) -> bool {
+    k.code == Char('c') && k.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+fn cycle(cursor: &mut usize, len: usize, key: KeyCode) {
+    match key {
+        Down | Tab | Char('j') => *cursor = (*cursor + 1) % len,
+        Up | BackTab | Char('k') => *cursor = (*cursor + len - 1) % len,
+        _ => {}
+    }
+}
+
+fn move_cursor(cursor: &mut usize, len: usize, key: KeyCode) {
+    let last = len.saturating_sub(1);
+    *cursor = match key {
+        Down | Char('j') => (*cursor + 1).min(last),
+        Up | Char('k') => cursor.saturating_sub(1),
+        Home => 0,
+        End => last,
+        _ => *cursor,
+    };
 }
 
 fn bytes(n: u64) -> String {
     let mut size = n as f64;
     for unit in ["B", "KiB", "MiB", "GiB", "TiB", "PiB"] {
         if size < 1024.0 {
-            return if unit == "B" {
-                format!("{n} B")
-            } else {
-                format!("{size:.1} {unit}")
-            };
+            return if unit == "B" { format!("{n} B") } else { format!("{size:.1} {unit}") };
         }
         size /= 1024.0;
     }
@@ -86,77 +128,44 @@ fn bytes(n: u64) -> String {
 impl View {
     // Cache filtered entries so progress redraws only format the visible window.
     fn rebuild(&mut self, reset: bool) {
-        let matches =
-            |f: &&Entry| self.filter.is_empty() || f.name.to_lowercase().contains(&self.filter);
+        let matches = |f: &&Entry| self.filter.is_empty() || f.name.to_lowercase().contains(&self.filter);
         let rows: Vec<_> = if self.shared {
             self.local.iter().filter(matches).cloned().collect()
         } else {
             self.catalog.keys().filter(matches).cloned().collect()
         };
-        let prev = self.selected.selected().and_then(|i| self.rows.get(i));
-        let next = if reset {
-            None
+        let prev = self.rows.get(self.cursor);
+        self.cursor = if reset {
+            0
         } else {
-            prev.and_then(|e| rows.binary_search(e).ok())
-                .or(self.selected.selected())
+            prev.and_then(|f| rows.binary_search(f).ok())
+                .unwrap_or(self.cursor)
+                .min(rows.len().saturating_sub(1))
         };
         self.rows = rows;
-        self.selected.select(next);
-        self.navigate(0);
+        if self.rows.is_empty() {
+            self.offset = 0;
+        }
     }
 
-    fn navigate(&mut self, delta: isize) {
-        let count = self.rows.len();
-        let next = self
-            .selected
-            .selected()
-            .unwrap_or(0)
-            .saturating_add_signed(delta);
-        self.selected
-            .select((count > 0).then_some(next.min(count.saturating_sub(1))));
-    }
-
-    fn start(&mut self, peer: &Peer) {
-        if self.active.is_some() {
-            self.message = "A transfer is in progress".into();
-            return;
-        }
-        if self.shared {
-            self.picker = Some(Picker::open());
-            return;
-        }
-        let Some(file) = self
-            .selected
-            .selected()
-            .and_then(|i| self.rows.get(i))
-            .cloned()
-        else {
-            return;
-        };
-        let dest = peer.downloads.clone();
-        let sources = self.catalog[&file].clone();
+    fn start(&mut self, peer: &Peer, file: Entry, source: Option<PathBuf>) {
         let progress = Progress::default();
-        let (entry, meter) = (file.clone(), progress.clone());
-        let task =
-            tokio::spawn(async move { transfer::download(&dest, &entry, &sources, &meter).await });
-        self.active = Some(Transfer {
-            importing: false,
-            task,
-            file,
-            progress,
-            start: Instant::now(),
-        });
+        let meter = progress.clone();
+        let importing = source.is_some();
+        let task = if let Some(path) = source {
+            let root = peer.share.clone();
+            tokio::spawn(async move { transfer::import(&path, &root, &meter).await })
+        } else {
+            let dest = peer.downloads.clone();
+            let sources = self.catalog[&file].clone();
+            let entry = file.clone();
+            tokio::spawn(async move { transfer::download(&dest, &entry, &sources, &meter).await })
+        };
+        self.active = Some(Transfer { importing, task, file, progress, start: Instant::now() });
     }
 
-    async fn finish(
-        &mut self,
-        peer: &Peer,
-        cancel: bool,
-        rescan: &tokio::sync::Notify,
-    ) -> Result<()> {
-        let Some(mut d) = self.active.take() else {
-            return Ok(());
-        };
+    async fn finish(&mut self, peer: &Peer, cancel: bool, rescan: &Notify) -> Result<()> {
+        let Some(mut d) = self.active.take() else { return Ok(()) };
         if cancel {
             d.task.abort();
         }
@@ -177,134 +186,120 @@ impl View {
         &mut self,
         key: KeyEvent,
         peer: &Peer,
-        refresh: &mut tokio::time::Interval,
-        rescan: &tokio::sync::Notify,
+        refresh: &mut Interval,
+        rescan: &Notify,
     ) -> Result<Option<Exit>> {
-        use KeyCode::*;
-        if key.code == Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if interrupt(key) {
             return Ok(Some(Exit::Quit));
         }
-        if self.show_details {
-            match key.code {
-                Esc | Enter | Char('i') => self.show_details = false,
-                Down => self.details_scroll = (self.details_scroll + 1).min(12),
-                Up => self.details_scroll = self.details_scroll.saturating_sub(1),
-                _ => {}
-            }
-            return Ok(None);
-        }
-        if self.confirming.is_some() {
-            match key.code {
-                Enter => return Ok(self.confirming.take()),
-                Esc => self.confirming = None,
-                _ => {}
-            }
-            return Ok(None);
-        }
-        if let Some(picker) = self.picker.as_mut() {
-            match picker.key(key.code) {
-                Pick::Close => self.picker = None,
-                Pick::Share(path, file) => {
-                    self.picker = None;
-                    let progress = Progress::default();
-                    let meter = progress.clone();
-                    let root = peer.share.clone();
-                    let task =
-                        tokio::spawn(async move { transfer::import(&path, &root, &meter).await });
-                    self.active = Some(Transfer {
-                        task,
-                        progress,
-                        file,
-                        start: Instant::now(),
-                        importing: true,
-                    });
-                }
-                Pick::Stay => {}
-            }
-            return Ok(None);
-        }
         let mut code = key.code;
-        if let Some(i) = self.menu {
-            let actions = self.actions();
-            match code {
-                Up | BackTab | Char('k') => {
-                    self.menu = Some((i + actions.len() - 1) % actions.len())
+        match &mut self.overlay {
+            Overlay::Details(scroll) => {
+                match code {
+                    Esc | Enter | Char('i') => self.overlay = Overlay::Files,
+                    Down => *scroll = (*scroll + 1).min(12),
+                    Up => *scroll = scroll.saturating_sub(1),
+                    _ => {}
                 }
-                Down | Tab | Char('j') => self.menu = Some((i + 1) % actions.len()),
-                Esc | Char('m') | Char('?') => self.menu = None,
-                Enter => {
-                    code = actions[i.min(actions.len() - 1)].0;
-                    if self.disabled(code) {
-                        return Ok(None);
-                    }
-                    self.menu = None;
-                }
-                _ => {}
-            }
-            if key.code != Enter {
                 return Ok(None);
             }
-        }
-        if self.search {
-            match code {
-                Esc => {
-                    self.search = false;
-                    self.filter.clear();
+            Overlay::Confirm(exit) => {
+                match code {
+                    Enter => return Ok(Some(*exit)),
+                    Esc => self.overlay = Overlay::Files,
+                    _ => {}
                 }
-                Enter => self.search = false,
-                Backspace => {
-                    self.filter.pop();
-                }
-                Char(c) if !c.is_control() && self.filter.len() < 255 => {
-                    self.filter.extend(c.to_lowercase())
-                }
-                _ => return Ok(None),
+                return Ok(None);
             }
-            self.rebuild(true);
-        } else {
-            match code {
-                Char('q') | Char('h') => {
-                    let exit = if code == Char('q') {
-                        Exit::Quit
-                    } else {
-                        Exit::Home
-                    };
-                    if self.active.is_some() {
-                        self.confirming = Some(exit)
-                    } else {
-                        return Ok(Some(exit));
+            Overlay::Picker(picker) => {
+                match picker.key(code) {
+                    Pick::Stay => return Ok(None),
+                    Pick::Share(path, file) => self.start(peer, file, Some(path)),
+                    Pick::Close => {}
+                }
+                self.overlay = Overlay::Files;
+                return Ok(None);
+            }
+            Overlay::Search => {
+                match code {
+                    Esc => {
+                        self.overlay = Overlay::Files;
+                        self.filter.clear();
+                    }
+                    Enter => self.overlay = Overlay::Files,
+                    Backspace => {
+                        self.filter.pop();
+                    }
+                    Char(c) if !c.is_control() && self.filter.len() < 255 => {
+                        self.filter.extend(c.to_lowercase())
+                    }
+                    _ => return Ok(None),
+                }
+                self.rebuild(true);
+                return Ok(None);
+            }
+            Overlay::Actions(index) => {
+                let mut i = *index;
+                let actions = self.actions();
+                match code {
+                    Enter => {
+                        code = actions[i].0;
+                        if self.disabled(code) {
+                            return Ok(None);
+                        }
+                        self.overlay = Overlay::Files;
+                    }
+                    Esc | Char('m') | Char('?') => {
+                        self.overlay = Overlay::Files;
+                        return Ok(None);
+                    }
+                    _ => {
+                        cycle(&mut i, actions.len(), code);
+                        self.overlay = Overlay::Actions(i);
+                        return Ok(None);
                     }
                 }
-                Char('m') | Char('?') | F(1) => self.menu = Some(0),
-                Char('i') => {
-                    self.show_details = true;
-                    self.details_scroll = 0;
-                }
-                Char('u') if self.active.is_none() => self.picker = Some(Picker::open()),
-                Char('r') => {
-                    rescan.notify_one();
-                    refresh.reset_immediately();
-                    self.message = "Refresh requested".into();
-                }
-                Char('/') => self.search = true,
-                Esc if self.filter.is_empty() => self.menu = Some(0),
-                Esc => {
-                    self.filter.clear();
-                    self.rebuild(false);
-                }
-                Tab | BackTab | Left | Right => {
-                    self.filter.clear();
-                    self.shared = !self.shared;
-                    self.rebuild(true);
-                }
-                Down | Char('j') => self.navigate(1),
-                Up | Char('k') => self.navigate(-1),
-                Home => self.navigate(isize::MIN),
-                End => self.navigate(isize::MAX),
-                Enter => self.start(peer),
-                Char('x') => self.finish(peer, true, rescan).await?,
-                _ => {}
             }
+            Overlay::Files => {}
+        }
+        match code {
+            Char('q') | Char('h') => {
+                let exit = if code == Char('q') { Exit::Quit } else { Exit::Home };
+                if self.active.is_none() {
+                    return Ok(Some(exit));
+                }
+                self.overlay = Overlay::Confirm(exit);
+            }
+            Char('m') | Char('?') | F(1) => self.overlay = Overlay::Actions(0),
+            Char('i') => self.overlay = Overlay::Details(0),
+            Enter if self.active.is_some() => self.message = "A transfer is in progress".into(),
+            Char('u') if self.active.is_some() => {}
+            Char('u') | Enter if self.shared || code == Char('u') => {
+                self.overlay = Overlay::Picker(Picker::open())
+            }
+            Enter => {
+                if let Some(file) = self.rows.get(self.cursor) {
+                    self.start(peer, file.clone(), None)
+                }
+            }
+            Char('r') => {
+                rescan.notify_one();
+                refresh.reset_immediately();
+                self.message = "Refresh requested".into();
+            }
+            Char('/') => self.overlay = Overlay::Search,
+            Esc if self.filter.is_empty() => self.overlay = Overlay::Actions(0),
+            Esc => {
+                self.filter.clear();
+                self.rebuild(false);
+            }
+            Tab | BackTab | Left | Right => {
+                self.filter.clear();
+                self.shared = !self.shared;
+                self.rebuild(true);
+            }
+            Char('x') => self.finish(peer, true, rescan).await?,
+            _ => move_cursor(&mut self.cursor, self.rows.len(), code),
         }
         Ok(None)
     }
@@ -379,12 +374,11 @@ pub async fn interact(
                     app.finish(peer, false,rescan).await?;
                     dirty = true;
                 }
-                if let Some(picker)=app.picker.as_mut() && picker.update().await? {dirty=true;}
+                if let Overlay::Picker(picker)=&mut app.overlay && picker.update().await? {dirty=true;}
                 for _ in 0..32 {
                     if !event::poll(Duration::ZERO)? { break }
                     dirty = true;
-                    if let Event::Key(key) = event::read()?
-                        && key.kind != KeyEventKind::Release
+                    if let Some(key) = read_key()?
                         && let Some(exit)=app.key(key, peer, &mut refresh,rescan).await? {
                         return Ok(exit)
                     }
@@ -416,33 +410,24 @@ mod tests {
             downloads: "downloads".into(),
             action: None,
         };
-        let mut view = View {
-            message: "Saved report".into(),
-            ..View::default()
-        };
+        let mut view = View { message: "Saved report".into(), ..View::default() };
         let mut refresh = interval(Duration::from_secs(5));
         let rescan = tokio::sync::Notify::new();
         let mut terminal = Terminal::new(TestBackend::new(40, 12))?;
         for key in [Char('m'), Enter, Char('m'), Down, Enter, Char('q'), Enter] {
-            view.key(
-                KeyEvent::new(key, KeyModifiers::NONE),
-                &peer,
-                &mut refresh,
-                &rescan,
-            )
-            .await?;
+            view.key(KeyEvent::new(key, KeyModifiers::NONE), &peer, &mut refresh, &rescan).await?;
             terminal.draw(|f| view.draw(f, 0))?;
         }
         assert!(view.shared);
-        assert!(!view.search);
+        assert!(matches!(view.overlay, Overlay::Files));
         assert_eq!(view.filter, "q");
         let buffer = terminal.backend().buffer();
-        assert!(buffer.content().chunks(40).any(|row| {
-            row.iter()
-                .map(Cell::symbol)
-                .collect::<String>()
-                .contains("Saved report")
-        }));
+        assert!(
+            buffer
+                .content()
+                .chunks(40)
+                .any(|row| { row.iter().map(Cell::symbol).collect::<String>().contains("Saved report") })
+        );
         Ok(())
     }
 
@@ -450,36 +435,30 @@ mod tests {
     fn filtering_refresh_and_small_terminals() -> Result<()> {
         let mut view = View::default();
         for size in 0..500 {
-            view.catalog.insert(
-                Entry {
-                    name: format!("file {size:03} 🐚"),
-                    size,
-                },
-                vec![],
-            );
+            view.catalog.insert(Entry { name: format!("file {size:03} 🐚"), size }, vec![]);
         }
         view.rebuild(false);
-        view.navigate(isize::MAX);
+        move_cursor(&mut view.cursor, view.rows.len(), End);
         view.catalog.pop_first();
         view.rebuild(false);
-        assert_eq!(view.selected.selected(), Some(498));
+        assert_eq!(view.cursor, 498);
         for (w, h) in [(1, 1), (34, 9), (80, 20)] {
             let mut terminal = Terminal::new(TestBackend::new(w, h))?;
             terminal.draw(|f| view.draw(f, 0))?;
             if w >= 34 {
                 let buffer = terminal.backend().buffer();
-                assert!(buffer.content().chunks(w as usize).any(|row| {
-                    row.iter()
-                        .map(Cell::symbol)
-                        .collect::<String>()
-                        .contains("499")
-                }));
+                assert!(
+                    buffer
+                        .content()
+                        .chunks(w as usize)
+                        .any(|row| { row.iter().map(Cell::symbol).collect::<String>().contains("499") })
+                );
             }
         }
         view.filter = "file 321".into();
         view.rebuild(true);
         assert_eq!(view.rows.len(), 1);
-        assert_eq!(view.selected.selected(), Some(0));
+        assert_eq!(view.cursor, 0);
         Ok(())
     }
 }

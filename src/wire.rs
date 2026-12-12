@@ -19,6 +19,13 @@ pub struct Entry {
     pub size: u64,
 }
 
+impl Entry {
+    // Includes JSON keys, integer fields and worst-case escaping of valid names.
+    pub fn cost(&self) -> usize {
+        48 + 2 * self.name.len()
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Peer {
     pub addr: SocketAddr,
@@ -84,9 +91,7 @@ pub async fn request(addr: &str, msg: Request) -> Result<(TcpStream, Reply)> {
 }
 
 pub async fn connect(addr: &str) -> Result<TcpStream> {
-    let stream = timeout(CONTROL, TcpStream::connect(addr))
-        .await
-        .context("connect timeout")??;
+    let stream = timeout(CONTROL, TcpStream::connect(addr)).await.context("connect timeout")??;
     stream.set_nodelay(true)?;
     Ok(stream)
 }
@@ -107,14 +112,10 @@ pub async fn serve<F: Future<Output = Result<()>> + Send + 'static>(
     let mut jobs = JoinSet::new();
     loop {
         tokio::select! {
-            Some(result) = jobs.join_next(), if !jobs.is_empty() => { result?; }
+            Some(result) = jobs.join_next(), if !jobs.is_empty() => { let _ = result?; }
             incoming = listener.accept(), if jobs.len() < 32 => {
                 let (stream, addr) = incoming?;
-                let job = handle(stream, addr);
-                jobs.spawn(async move {
-                    // Protocol errors and disconnects are scoped to this connection.
-                    let _ = job.await;
-                });
+                jobs.spawn(handle(stream, addr));
             }
         }
     }

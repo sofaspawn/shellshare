@@ -11,14 +11,6 @@ enum Role {
 }
 
 impl Role {
-    fn title(self) -> &'static str {
-        match self {
-            Self::Host => "Host a network",
-            Self::Join => "Join a network",
-            Self::Tracker => "Run a tracker",
-        }
-    }
-
     fn fields(self) -> &'static [usize] {
         match self {
             Self::Host => &[0, 1, 3, 4, 5],
@@ -27,24 +19,25 @@ impl Role {
         }
     }
 }
+
 const ROLES: [Role; 3] = [Role::Host, Role::Join, Role::Tracker];
-const LABELS: [&str; 6] = [
-    "Bind IP",
-    "Tracker port",
-    "Tracker address",
-    "Peer port",
-    "Share folder",
-    "Save downloads",
-];
-const HINTS: [&str; 6] = [
-    "127.0.0.1 stays local. For LAN use your LAN IP.",
-    "Peers connect to this TCP port.",
-    "Enter a host and port, e.g. 192.168.1.10:8080.",
-    "Use 0 to choose an available TCP port.",
-    "All supported files here will be shared.",
-    "Existing files are never overwritten.",
+const MENU: [(&str, &str); 4] = [
+    ("Host a network", "Start a tracker and share files from this machine."),
+    ("Join a network", "Connect to a tracker, browse and share files."),
+    ("Run a tracker", "Provide discovery only, without sharing files."),
+    ("Quit", ""),
 ];
 
+const FIELDS: [(&str, &str); 6] = [
+    ("Bind IP", "127.0.0.1 stays local. For LAN use your LAN IP."),
+    ("Tracker port", "Peers connect to this TCP port."),
+    ("Tracker address", "Enter a host and port, e.g. 192.168.1.10:8080."),
+    ("Peer port", "Use 0 to choose an available TCP port."),
+    ("Share folder", "All supported files here will be shared."),
+    ("Save downloads", "Existing files are never overwritten."),
+];
+
+#[derive(Default)]
 struct Launcher {
     choice: usize,
     setup: Option<Role>,
@@ -56,30 +49,18 @@ struct Launcher {
 
 impl Launcher {
     fn new(peer: Option<&Peer>) -> Self {
-        let mut values = [
-            "127.0.0.1",
-            "8080",
-            "127.0.0.1:8080",
-            "0",
-            "files",
-            "downloads",
-        ]
-        .map(String::from);
-        if let Some(p) = peer {
-            values[0] = p.bind.to_string();
-            values[2] = p.tracker.clone();
-            values[3] = p.port.to_string();
-            values[4] = p.share.display().to_string();
-            values[5] = p.downloads.display().to_string();
-        }
-        Self {
-            choice: usize::from(peer.is_some()),
-            setup: None,
-            field: 0,
-            editing: None,
-            values,
-            error: String::new(),
-        }
+        let values = match peer {
+            Some(p) => [
+                p.bind.to_string(),
+                "8080".into(),
+                p.tracker.clone(),
+                p.port.to_string(),
+                p.share.display().to_string(),
+                p.downloads.display().to_string(),
+            ],
+            None => ["127.0.0.1", "8080", "127.0.0.1:8080", "0", "files", "downloads"].map(String::from),
+        };
+        Self { choice: usize::from(peer.is_some()), values, ..Self::default() }
     }
 
     fn config(&self, role: Role) -> Result<(Peer, u16)> {
@@ -97,10 +78,7 @@ impl Launcher {
         if role != Role::Join {
             port = v[1].parse().context("Invalid tracker port")?;
             ensure!(port > 0, "Tracker port must be 1–65535");
-            ensure!(
-                !bind.is_unspecified() || role == Role::Tracker,
-                "Choose a specific local IP to host"
-            );
+            ensure!(!bind.is_unspecified() || role == Role::Tracker, "Choose a specific local IP to host");
             peer.tracker = SocketAddr::new(bind, port).to_string();
         } else {
             ensure!(
@@ -111,30 +89,20 @@ impl Launcher {
         }
         if role != Role::Tracker {
             peer.port = v[3].parse().context("Peer port must be 0–65535")?;
-            ensure!(
-                !v[4].is_empty() && !v[5].is_empty(),
-                "Both folders are required"
-            );
+            ensure!(!v[4].is_empty() && !v[5].is_empty(), "Both folders are required");
         }
         Ok((peer, port))
     }
 
     fn draw(&self, f: &mut Frame) {
-        let area = f.area();
-        if area.height < 9 || area.width < 34 {
-            f.render_widget(
-                Paragraph::new("Resize to 34×9 · Ctrl+C quit").fg(WARN),
-                area,
-            );
-            return;
-        }
+        let Some(area) = screen(f) else { return };
         let compact = area.height < 19 || area.width < 60;
         let panel = center(area, 72, if compact { 14 } else { 19 });
         let [brand, body, notice, keys] = Layout::vertical([
-            Constraint::Length(if compact { 1 } else { 3 }),
-            Constraint::Min(1),
-            Constraint::Length(if compact { 1 } else { 2 }),
-            Constraint::Length(1),
+            Length(if compact { 1 } else { 3 }),
+            Min(1),
+            Length(if compact { 1 } else { 2 }),
+            Length(1),
         ])
         .areas(panel);
         f.render_widget(
@@ -144,7 +112,7 @@ impl Launcher {
             ]),
             brand,
         );
-        let title = self.setup.map_or("Start a session", Role::title);
+        let title = if self.setup.is_some() { MENU[self.choice].0 } else { "Start a session" };
         let block = panel_block(title);
         let inner = block.inner(body);
         f.render_widget(block, body);
@@ -157,19 +125,15 @@ impl Launcher {
             lines.push(menu_line("Start session", self.field == 0));
             for (i, &id) in role.fields().iter().enumerate() {
                 let focused = self.field == i + 1;
-                let editing = focused && self.editing.is_some();
-                let value = if editing {
-                    self.editing.as_ref().unwrap()
-                } else {
-                    &self.values[id]
-                };
+                let edit = self.editing.as_ref().filter(|_| focused);
+                let value = edit.unwrap_or(&self.values[id]);
                 if focused {
                     selected = lines.len();
                 }
-                let suffix = if editing { "▏" } else { "" };
+                let suffix = if edit.is_some() { "▏" } else { "" };
                 let text = format!(
                     "{:<16} {}{}",
-                    LABELS[id],
+                    FIELDS[id].0,
                     tail(value, inner.width.saturating_sub(23) as usize),
                     suffix
                 );
@@ -180,29 +144,12 @@ impl Launcher {
                 let hint = if self.field == 0 {
                     "Choose a field to edit it, or start with these settings."
                 } else {
-                    HINTS[role.fields()[self.field - 1]]
+                    FIELDS[role.fields()[self.field - 1]].1
                 };
                 lines.push(Line::from(format!("   {hint}")).fg(MUTED));
             }
         } else {
-            for (i, (label, desc)) in [
-                (
-                    "Host a network",
-                    "Start a tracker and share files from this machine.",
-                ),
-                (
-                    "Join a network",
-                    "Connect to a tracker, browse and share files.",
-                ),
-                (
-                    "Run a tracker",
-                    "Provide discovery only, without sharing files.",
-                ),
-                ("Quit", ""),
-            ]
-            .iter()
-            .enumerate()
-            {
+            for (i, (label, desc)) in MENU.iter().enumerate() {
                 if i == self.choice {
                     selected = lines.len();
                 }
@@ -213,44 +160,26 @@ impl Launcher {
                 }
             }
         }
-        let offset = (selected + 1).saturating_sub(inner.height as usize);
-        f.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), inner);
-        let msg = if self.error.is_empty() {
-            if self.setup.is_some() {
-                if compact {
-                    "Trusted networks only · Plaintext"
-                } else {
-                    "Trusted networks only · Files are shared without encryption."
-                }
-            } else {
-                "Choose how to connect."
-            }
-        } else {
-            &self.error
+        menu_window(f, inner, lines, selected);
+        let (msg, color) = match (&*self.error, self.setup, compact) {
+            ("", None, _) => ("Choose how to connect.", MUTED),
+            ("", _, true) => ("Trusted networks only · Plaintext", MUTED),
+            ("", _, false) => ("Trusted networks only · Files are shared without encryption.", MUTED),
+            (error, _, _) => (error, WARN),
         };
-        f.render_widget(
-            Paragraph::new(msg)
-                .fg(if self.error.is_empty() { MUTED } else { WARN })
-                .wrap(Wrap { trim: true }),
-            notice,
-        );
-        footer(
-            f,
-            keys,
-            if self.editing.is_some() {
-                "Enter save  Esc undo  ^U clear"
-            } else if self.setup.is_some() {
-                "↑↓ move   Enter select   Esc back"
-            } else {
-                "↑↓ move   Enter select   q quit"
-            },
-        );
+        f.render_widget(Paragraph::new(msg).fg(color).wrap(Wrap { trim: true }), notice);
+        let help = match (&self.editing, self.setup) {
+            (Some(_), _) => "Enter save  Esc undo  ^U clear",
+            (_, Some(_)) => "↑↓ move   Enter select   Esc back",
+            _ => "↑↓ move   Enter select   q quit",
+        };
+        footer(f, keys, help);
     }
 
     fn key(&mut self, key: KeyEvent) -> Option<Choice> {
         use KeyCode::*;
         self.error.clear();
-        if key.code == Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if interrupt(key) {
             return Some(Choice::Quit);
         }
         if let Some(text) = self.editing.as_mut() {
@@ -270,25 +199,21 @@ impl Launcher {
         } else if let Some(role) = self.setup {
             let count = role.fields().len() + 1;
             match key.code {
-                Down | Tab | Char('j') => self.field = (self.field + 1) % count,
-                Up | BackTab | Char('k') => self.field = (self.field + count - 1) % count,
                 Home => self.field = 0,
                 Esc => self.setup = None,
                 Enter if self.field == 0 => return Some(Choice::Start(role)),
                 Enter => self.editing = Some(self.values[role.fields()[self.field - 1]].clone()),
-                _ => {}
+                code => cycle(&mut self.field, count, code),
             }
         } else {
             match key.code {
-                Down | Tab | Char('j') => self.choice = (self.choice + 1) % 4,
-                Up | BackTab | Char('k') => self.choice = (self.choice + 3) % 4,
                 Char('q') | Esc => return Some(Choice::Quit),
                 Enter if self.choice == 3 => return Some(Choice::Quit),
                 Enter => {
                     self.setup = Some(ROLES[self.choice]);
                     self.field = 0;
                 }
-                _ => {}
+                code => cycle(&mut self.choice, MENU.len(), code),
             }
         }
         None
@@ -300,90 +225,69 @@ enum Choice {
     Start(Role),
 }
 
-async fn session(
-    terminal: &mut DefaultTerminal,
-    role: Role,
-    peer: &Peer,
-    port: u16,
-) -> Result<Exit> {
+async fn session(terminal: &mut DefaultTerminal, role: Role, peer: &Peer, port: u16) -> Result<Exit> {
     if role == Role::Join {
         return peer.serve(Some(terminal)).await;
     }
-    let listener = TcpListener::bind((peer.bind, port))
-        .await
-        .context("Cannot start tracker")?;
+    let listener = TcpListener::bind((peer.bind, port)).await.context("Cannot start tracker")?;
     let addr = listener.local_addr()?;
+    let index = std::sync::Arc::new(tokio::sync::Mutex::new(tracker::Index::default()));
     tokio::select! {
-        r=tracker::run(listener)=>r.map(|_|Exit::Home),
+        r=tracker::serve(listener,index.clone())=>r.map(|_|Exit::Home),
         r=async {
             if role==Role::Host {peer.serve(Some(terminal)).await}
-            else {monitor(terminal,addr).await}
+            else {monitor(terminal,addr,&index).await}
         }=>r,
     }
 }
 
-async fn monitor(terminal: &mut DefaultTerminal, addr: SocketAddr) -> Result<Exit> {
+async fn monitor(
+    terminal: &mut DefaultTerminal,
+    addr: SocketAddr,
+    index: &tokio::sync::Mutex<tracker::Index>,
+) -> Result<Exit> {
     let mut tick = interval(Duration::from_millis(50));
     let mut refresh = interval(Duration::from_secs(2));
     let mut rows = Vec::new();
     let mut offset = 0usize;
-    let endpoint = if addr.ip().is_unspecified() {
-        SocketAddr::new(
-            if addr.is_ipv4() {
-                std::net::Ipv4Addr::LOCALHOST.into()
-            } else {
-                std::net::Ipv6Addr::LOCALHOST.into()
-            },
-            addr.port(),
-        )
-    } else {
-        addr
-    }
-    .to_string();
-    let mut query = None;
-    let mut dirty = true;
     loop {
         tokio::select! {
-            _=refresh.tick(),if query.is_none()=>query=Some(Box::pin(tracker::peers(&endpoint))),
-            r=async {query.as_mut().unwrap().await},if query.is_some()=>{
-                query=None;
-                rows=r?.into_iter().map(|p|Line::from(format!("  {:<28} {} files",p.addr.to_string(),p.files.len()))).collect();
-                dirty=true;
-            }
+            _=refresh.tick()=>rows=index.lock().await.summary(),
             _=tick.tick()=>{
-                if event::poll(Duration::ZERO)? {
-                    dirty=true;
-                    if let Event::Key(k)=event::read()? && k.kind!=KeyEventKind::Release {
-                        match k.code {
-                            KeyCode::Esc=>return Ok(Exit::Home),
-                            KeyCode::Char('q')=>return Ok(Exit::Quit),
-                            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL)=>return Ok(Exit::Quit),
-                            KeyCode::Up=>offset=offset.saturating_sub(1),
-                            KeyCode::Down=>offset+=1,
-                            _=>{}
-                        }
+                if !event::poll(Duration::ZERO)? {continue}
+                if let Some(k)=read_key()? {
+                    match k.code {
+                        Esc=>return Ok(Exit::Home),
+                        Char('q')=>return Ok(Exit::Quit),
+                        _ if interrupt(k)=>return Ok(Exit::Quit),
+                        Up=>offset=offset.saturating_sub(1),
+                        Down=>offset+=1,
+                        _=>{}
                     }
-                }
-                if dirty {
-                    terminal.draw(|f|{
-                        let [top,body,bottom]=Layout::vertical([Constraint::Length(1),Constraint::Min(1),Constraint::Length(1)]).areas(f.area());
-                        f.render_widget(Line::from(format!(" ● Tracker running   {addr}")).fg(ACCENT).bold(),top);
-                        offset=offset.min(rows.len().saturating_sub(body.height.saturating_sub(2) as usize));
-                        let content=if rows.is_empty(){vec![Line::from("  Waiting for peers…").fg(MUTED)]}else{rows.iter().skip(offset).take(body.height as usize).cloned().collect()};
-                        f.render_widget(Paragraph::new(content).block(panel_block(&format!("Connected peers · {}",rows.len()))),body);
-                        footer(f,bottom,"↑↓ scroll   Esc stop & return   q quit");
-                    })?;
-                    dirty=false;
                 }
             }
         }
+        terminal.draw(|f| {
+            let [top, body, bottom] = Layout::vertical([Length(1), Min(1), Length(1)]).areas(f.area());
+            f.render_widget(Line::from(format!(" ● Tracker running   {addr}")).fg(ACCENT).bold(), top);
+            offset = offset.min(rows.len().saturating_sub(body.height.saturating_sub(2) as usize));
+            let mut content: Vec<_> = rows
+                .iter()
+                .skip(offset)
+                .take(body.height as usize)
+                .map(|(ip, n)| Line::from(format!("  {:<28} {n} files", ip.to_string())))
+                .collect();
+            if rows.is_empty() {
+                content.push(Line::from("  Waiting for peers…").fg(MUTED));
+            }
+            let block = panel_block(&format!("Connected peers · {}", rows.len()));
+            f.render_widget(Paragraph::new(content).block(block), body);
+            footer(f, bottom, "↑↓ scroll   Esc stop & return   q quit");
+        })?;
     }
 }
 
-pub(super) async fn launch(
-    terminal: &mut DefaultTerminal,
-    mut initial: Option<Peer>,
-) -> Result<()> {
+pub(super) async fn launch(terminal: &mut DefaultTerminal, mut initial: Option<Peer>) -> Result<()> {
     let mut home = Launcher::new(initial.as_ref());
     let mut tick = interval(Duration::from_millis(40));
     loop {
@@ -396,9 +300,7 @@ pub(super) async fn launch(
                 if !event::poll(Duration::ZERO)? {
                     continue;
                 }
-                let ev = event::read()?;
-                if let Event::Key(k) = ev
-                    && k.kind != KeyEventKind::Release
+                if let Some(k) = read_key()?
                     && let Some(choice) = home.key(k)
                 {
                     match choice {
@@ -448,17 +350,11 @@ mod tests {
         for key in [Enter, Enter, Backspace, Esc, Home] {
             press(&mut app, key);
         }
-        assert!(matches!(
-            press(&mut app, Enter),
-            Some(Choice::Start(Role::Host))
-        ));
+        assert!(matches!(press(&mut app, Enter), Some(Choice::Start(Role::Host))));
         assert_eq!(app.config(Role::Host).unwrap().0.tracker, "127.0.0.1:9090");
         for key in [Esc, Down, Enter] {
             press(&mut app, key);
         }
-        assert!(matches!(
-            press(&mut app, Enter),
-            Some(Choice::Start(Role::Join))
-        ));
+        assert!(matches!(press(&mut app, Enter), Some(Choice::Start(Role::Join))));
     }
 }

@@ -1,13 +1,22 @@
 use super::*;
 
-pub(super) const ACCENT: Color = Color::Indexed(80);
-pub(super) const MUTED: Color = Color::Indexed(246);
-pub(super) const WARN: Color = Color::Indexed(215);
-pub(super) const INK: Color = Color::Indexed(16);
+pub const ACCENT: Color = Color::Indexed(80);
+pub const MUTED: Color = Color::Indexed(246);
+pub const WARN: Color = Color::Indexed(215);
+pub const INK: Color = Color::Indexed(16);
 const BORDER: Color = Color::Indexed(60);
 const BAR: Color = Color::Indexed(236);
 
-pub(super) fn center(area: Rect, width: u16, height: u16) -> Rect {
+pub fn screen(f: &mut Frame) -> Option<Rect> {
+    let area = f.area();
+    if area.width >= 34 && area.height >= 9 {
+        return Some(area);
+    }
+    f.render_widget(Paragraph::new("Resize to 34×9 · Ctrl+C quit").fg(WARN), area);
+    None
+}
+
+pub fn center(area: Rect, width: u16, height: u16) -> Rect {
     Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y + area.height.saturating_sub(height) / 2,
@@ -16,22 +25,19 @@ pub(super) fn center(area: Rect, width: u16, height: u16) -> Rect {
     )
 }
 
-pub(super) fn panel_block(title: &str) -> Block<'static> {
+pub fn panel_block(title: &str) -> Block<'static> {
     Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(BORDER))
         .title(format!(" {title} ").fg(ACCENT).bold())
 }
 
-pub(super) fn popup(f: &mut Frame, width: u16, height: u16, title: &str) -> Rect {
+pub fn popup(f: &mut Frame, width: u16, height: u16, title: &str) -> Rect {
     let area = center(f.area(), width, height);
     let full = f.area();
     f.buffer_mut().set_style(
         full,
-        Style::new()
-            .fg(Color::Indexed(240))
-            .bg(Color::Reset)
-            .remove_modifier(Modifier::all()),
+        Style::new().fg(Color::Indexed(240)).bg(Color::Reset).remove_modifier(ratatui::style::Modifier::all()),
     );
     f.render_widget(Clear, area);
     let block = panel_block(title).border_style(Style::new().fg(ACCENT));
@@ -40,7 +46,12 @@ pub(super) fn popup(f: &mut Frame, width: u16, height: u16, title: &str) -> Rect
     inner.inner(Margin::new(1, 0))
 }
 
-pub(super) fn tail(text: &str, width: usize) -> String {
+pub fn menu_window(f: &mut Frame, area: Rect, lines: Vec<Line>, selected: usize) {
+    let offset = (selected + 1).saturating_sub(area.height as usize);
+    f.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), area);
+}
+
+pub fn tail(text: &str, width: usize) -> String {
     if text.width() <= width {
         return text.into();
     }
@@ -56,7 +67,7 @@ pub(super) fn tail(text: &str, width: usize) -> String {
     format!("…{}", &text[start..])
 }
 
-pub(super) fn footer(f: &mut Frame, area: Rect, text: &str) {
+pub fn footer(f: &mut Frame, area: Rect, text: &str) {
     let mut spans = vec![];
     for item in text.split("  ").filter(|s| !s.is_empty()) {
         let (key, label) = item.trim().split_once(' ').unwrap_or((item, ""));
@@ -66,30 +77,20 @@ pub(super) fn footer(f: &mut Frame, area: Rect, text: &str) {
     f.render_widget(Paragraph::new(Line::from(spans)).bg(BAR), area);
 }
 
-pub(super) fn menu_line(text: &str, selected: bool) -> Line<'static> {
+pub fn menu_line(text: &str, selected: bool) -> Line<'static> {
     if selected {
-        Line::from(format!("  › {text}  "))
-            .bg(ACCENT)
-            .fg(INK)
-            .bold()
+        Line::from(format!("  › {text}  ")).bg(ACCENT).fg(INK).bold()
     } else {
         Line::from(format!("    {text}"))
     }
 }
 
 impl View {
-    pub(super) fn actions(&self) -> Vec<(KeyCode, &'static str, &'static str)> {
+    pub fn actions(&self) -> Vec<(KeyCode, &'static str, &'static str)> {
         use KeyCode::*;
+        let switch = if self.shared { "Browse network" } else { "View shared files" };
         let mut items = vec![
-            (
-                Tab,
-                "Tab",
-                if self.shared {
-                    "Browse network"
-                } else {
-                    "View shared files"
-                },
-            ),
+            (Tab, "Tab", switch),
             (Char('/'), "/", "Filter by name"),
             (Char('r'), "r", "Refresh files"),
             (Char('u'), "u", "Share a file…"),
@@ -105,7 +106,7 @@ impl View {
         items
     }
 
-    pub(super) fn disabled(&self, code: KeyCode) -> bool {
+    pub fn disabled(&self, code: KeyCode) -> bool {
         match code {
             KeyCode::Enter => self.shared || self.active.is_some() || self.rows.is_empty(),
             KeyCode::Char('u') => self.active.is_some(),
@@ -117,13 +118,11 @@ impl View {
     fn draw_menu(&self, f: &mut Frame, index: usize) {
         let actions = self.actions();
         let area = popup(f, 48, actions.len() as u16 + 5, "Actions");
-        let [list, keys] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
-        let offset = (index + 1).saturating_sub(list.height as usize);
+        let [list, keys] = Layout::vertical([Min(1), Length(1)]).areas(area);
+
         let lines = actions
             .iter()
             .enumerate()
-            .skip(offset)
             .map(|(i, (code, key, label))| {
                 let text = format!("{key:<5} {label}");
                 if self.disabled(*code) {
@@ -134,30 +133,20 @@ impl View {
                 }
             })
             .collect::<Vec<_>>();
-        f.render_widget(Paragraph::new(lines), list);
+        menu_window(f, list, lines, index);
         footer(f, keys, "↑↓ move   Enter run   Esc back");
     }
 
     fn file_list(&mut self, f: &mut Frame, area: Rect) {
         let count = self.rows.len();
-        let index = self.selected.selected().unwrap_or(0);
-        let title = if self.shared {
-            "Shared files"
-        } else {
-            "Network files"
-        };
-        let block = panel_block(&format!("{title}  ·  {count}")).title_bottom(
-            Line::from(format!(
-                " {} / {count} ",
-                if count == 0 { 0 } else { index + 1 }
-            ))
-            .right_aligned()
-            .fg(MUTED),
-        );
+        let index = self.cursor;
+        let title = if self.shared { "Shared files" } else { "Network files" };
+        let position = (index + 1).min(count);
+        let counter = Line::from(format!(" {position} / {count} ")).right_aligned().fg(MUTED);
+        let block = panel_block(&format!("{title}  ·  {count}")).title_bottom(counter);
         let inner = block.inner(area);
         f.render_widget(block, area);
-        let [head, list] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+        let [head, list] = Layout::vertical([Length(1), Min(1)]).areas(inner);
         let sources = !self.shared && inner.width >= 42;
         let width = inner.width.saturating_sub(if sources { 25 } else { 15 }) as usize;
         let row = |label: &str, size: &str, num: &str, active: bool| {
@@ -169,18 +158,10 @@ impl View {
                 name.push('…');
             }
             let fill = " ".repeat(width.saturating_sub(name.width()));
-            let end = if sources {
-                format!("{num:>9} ")
-            } else {
-                String::new()
-            };
+            let end = if sources { format!("{num:>9} ") } else { String::new() };
             let marker = if active { " › " } else { "   " };
             let line = Line::from(format!("{marker}{name}{fill}{size:>11} {end}"));
-            if active {
-                line.bg(ACCENT).fg(INK).bold()
-            } else {
-                line
-            }
+            if active { line.bg(ACCENT).fg(INK).bold() } else { line }
         };
         f.render_widget(row("NAME", "SIZE", "SOURCES", false).fg(MUTED).bold(), head);
         if count == 0 {
@@ -193,54 +174,39 @@ impl View {
             } else {
                 "No files yet · u to share"
             };
-            f.render_widget(
-                Line::from(hint).centered().fg(MUTED),
-                center(list, list.width, 1),
-            );
+            f.render_widget(Line::from(hint).centered().fg(MUTED), center(list, list.width, 1));
             return;
         }
         let height = list.height as usize;
-        let offset = self
-            .selected
-            .offset()
-            .min(index)
-            .max((index + 1).saturating_sub(height))
-            .min(count.saturating_sub(height));
-        *self.selected.offset_mut() = offset;
-        let lines = self
-            .rows
-            .iter()
-            .enumerate()
-            .skip(offset)
-            .take(height)
-            .map(|(i, file)| {
-                let number = if sources {
-                    self.catalog[file].len().to_string()
-                } else {
-                    String::new()
-                };
-                row(&file.name, &bytes(file.size), &number, i == index)
-            })
-            .collect::<Vec<_>>();
-        f.render_widget(Paragraph::new(lines), list);
+        self.offset =
+            self.offset.min(index).max((index + 1).saturating_sub(height)).min(count.saturating_sub(height));
+        for (i, file) in self.rows.iter().enumerate().skip(self.offset).take(height) {
+            let number = if sources { self.catalog[file].len().to_string() } else { String::new() };
+            let y = list.y + (i - self.offset) as u16;
+            f.render_widget(
+                row(&file.name, &bytes(file.size), &number, i == index),
+                Rect::new(list.x, y, list.width, 1),
+            );
+        }
+    }
+
+    fn fields(&self, folder: &'static str) -> [(&'static str, &str); 4] {
+        [
+            ("Tracker", &self.tracker),
+            ("Listening", &self.peer),
+            (folder, &self.share),
+            ("Downloads", &self.downloads),
+        ]
     }
 
     fn details(&self, f: &mut Frame, area: Rect) {
         let mut lines = vec![];
-        for (title, value) in [
-            ("Tracker", &self.tracker),
-            ("Listening", &self.peer),
-            ("Sharing", &self.share),
-            ("Downloads", &self.downloads),
-        ] {
+        for (title, value) in self.fields("Sharing") {
             lines.push(Line::from(format!(" {title}")).fg(MUTED));
-            lines.push(Line::from(format!(
-                " {}",
-                tail(value, area.width.saturating_sub(4) as usize)
-            )));
+            lines.push(Line::from(format!(" {}", tail(value, area.width.saturating_sub(4) as usize))));
         }
 
-        if let Some(file) = self.selected.selected().and_then(|i| self.rows.get(i)) {
+        if let Some(file) = self.rows.get(self.cursor) {
             lines.push(Line::default());
             lines.push(Line::from(" Selected").fg(MUTED));
             lines.push(Line::from(format!(" {}", file.name)).bold());
@@ -254,33 +220,17 @@ impl View {
         f.render_widget(Paragraph::new(lines).block(panel_block("Session")), area);
     }
 
-    pub(super) fn draw(&mut self, f: &mut Frame, sent: u64) {
-        let area = f.area();
-        if area.width < 34 || area.height < 9 {
-            f.render_widget(
-                Paragraph::new("Resize to 34×9 · Ctrl+C quit").fg(WARN),
-                area,
-            );
-            return;
-        }
+    pub fn draw(&mut self, f: &mut Frame, sent: u64) {
+        let Some(area) = screen(f) else { return };
+        let search = matches!(self.overlay, Overlay::Search);
         let wide = area.width >= 84 && area.height >= 17;
         let status_height = if area.height >= 15 { 3 } else { 1 };
-        let [header, tabs, body, status, keys] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(4),
-            Constraint::Length(status_height),
-            Constraint::Length(1),
-        ])
-        .areas(area);
+        let [header, tabs, body, status, keys] =
+            Layout::vertical([Length(1), Length(1), Min(4), Length(status_height), Length(1)]).areas(area);
         let online = self.error.is_empty();
         let mut brand = vec![
             " ⇄ Shellshare ".bg(ACCENT).fg(INK).bold(),
-            if online {
-                "  ● Online".fg(ACCENT)
-            } else {
-                "  ● Offline".fg(WARN)
-            },
+            if online { "  ● Online".fg(ACCENT) } else { "  ● Offline".fg(WARN) },
         ];
         if wide {
             brand.push(format!("   ↑ {} sent", bytes(sent)).fg(MUTED));
@@ -289,51 +239,33 @@ impl View {
         }
         f.render_widget(Line::from(brand), header);
         let tab = |name: &'static str, active: bool| {
-            if active {
-                name.fg(ACCENT).bold().underlined()
-            } else {
-                name.fg(MUTED)
-            }
+            if active { name.fg(ACCENT).bold().underlined() } else { name.fg(MUTED) }
         };
-        let tabs_line = if self.search || !self.filter.is_empty() {
+        let tabs_line = if search || !self.filter.is_empty() {
             Line::from(format!(
                 " Filter  {}{}",
                 tail(&self.filter, tabs.width.saturating_sub(11) as usize),
-                if self.search { "▏" } else { "" }
+                if search { "▏" } else { "" }
             ))
             .fg(WARN)
         } else {
-            Line::from(vec![
-                tab(" Network ", !self.shared),
-                "   ".into(),
-                tab(" Shared ", self.shared),
-            ])
+            Line::from(vec![tab(" Network ", !self.shared), "   ".into(), tab(" Shared ", self.shared)])
         };
         f.render_widget(tabs_line, tabs);
         if wide {
-            let [files, details] =
-                Layout::horizontal([Constraint::Min(1), Constraint::Length(30)]).areas(body);
+            let [files, details] = Layout::horizontal([Min(1), Length(30)]).areas(body);
             self.file_list(f, files);
             self.details(f, details);
         } else {
             self.file_list(f, body);
         }
         let extra = u16::from(status_height > 1);
-        let [message, bar, info] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(extra),
-            Constraint::Length(extra),
-        ])
-        .areas(status);
+        let [message, bar, info] = Layout::vertical([Length(1), Length(extra), Length(extra)]).areas(status);
         if let Some(d) = &self.active {
             let n = d.progress.bytes();
             let ratio = (n as f64 / d.file.size.max(1) as f64).min(1.);
             let rate = (n as f64 / d.start.elapsed().as_secs_f64().max(0.1)) as u64;
-            let verb = if d.importing {
-                "Sharing"
-            } else {
-                "Downloading"
-            };
+            let verb = if d.importing { "Sharing" } else { "Downloading" };
             f.render_widget(
                 Line::from(format!(" {verb}  {:.0}%  {}", ratio * 100., d.file.name)).fg(ACCENT),
                 message,
@@ -341,12 +273,7 @@ impl View {
             f.render_widget(
                 Gauge::default()
                     .ratio(ratio)
-                    .label(format!(
-                        "{} / {}   {}/s",
-                        bytes(n),
-                        bytes(d.file.size),
-                        bytes(rate)
-                    ))
+                    .label(format!("{} / {}   {}/s", bytes(n), bytes(d.file.size), bytes(rate)))
                     .gauge_style(Style::new().fg(ACCENT).bg(BAR)),
                 bar,
             );
@@ -356,90 +283,59 @@ impl View {
             } else {
                 self.error.as_str()
             };
-            f.render_widget(
-                Line::from(format!(" {msg}")).fg(if online { ACCENT } else { WARN }),
-                message,
-            );
+            f.render_widget(Line::from(format!(" {msg}")).fg(if online { ACCENT } else { WARN }), message);
             if !online {
                 f.render_widget(Line::from(format!(" {}", self.message)), bar);
             } else if !wide {
                 f.render_widget(
-                    Line::from(format!(
-                        " Share: {}    Save: {}",
-                        self.share, self.downloads
-                    ))
-                    .fg(MUTED),
+                    Line::from(format!(" Share: {}    Save: {}", self.share, self.downloads)).fg(MUTED),
                     bar,
                 );
             }
         }
-        let detail = if self.search {
-            " Type a name to narrow the list".to_string()
-        } else if !wide {
-            self.selected
-                .selected()
-                .and_then(|i| self.rows.get(i))
-                .map_or(String::new(), |e| format!(" {} · {} bytes", e.name, e.size))
-        } else {
+        let detail = if search {
+            " Type a name to narrow the list".into()
+        } else if wide {
             " Tab switch view    r refresh    i session details    h home".into()
+        } else {
+            self.rows.get(self.cursor).map_or(String::new(), |e| format!(" {} · {} bytes", e.name, e.size))
         };
         f.render_widget(Line::from(detail).fg(MUTED), info);
-        let help = if self.search {
-            "Enter apply   Esc clear"
-        } else if area.width < 50 {
-            "m Actions  ↑↓ move  Tab view"
-        } else if self.active.is_some() {
-            "m Actions   x cancel   Tab view   q quit"
-        } else if self.shared {
-            "m Actions   u share file   Tab network   q quit"
-        } else if area.width < 72 {
-            "m Actions  ↑↓ move  Enter download  u share"
-        } else {
-            "m Actions   ↑↓ move   Enter download   u share file   / filter   q quit"
+        let help = match () {
+            _ if search => "Enter apply   Esc clear",
+            _ if area.width < 50 => "m Actions  ↑↓ move  Tab view",
+            _ if self.active.is_some() => "m Actions   x cancel   Tab view   q quit",
+            _ if self.shared => "m Actions   u share file   Tab network   q quit",
+            _ if area.width < 72 => "m Actions  ↑↓ move  Enter download  u share",
+            _ => "m Actions   ↑↓ move   Enter download   u share file   / filter   q quit",
         };
         footer(f, keys, help);
-        if self.show_details {
-            let inner = popup(f, 68, 18, "Session details");
-            let [body, help] =
-                Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
-            let lines = [
-                ("Tracker", self.tracker.clone()),
-                ("Listening", self.peer.clone()),
-                ("Shared folder", self.share.clone()),
-                ("Downloads", self.downloads.clone()),
-                ("Sent", bytes(sent)),
-                (
-                    "Status",
-                    if online {
-                        "Online".into()
-                    } else {
-                        self.error.clone()
-                    },
-                ),
-            ];
-            let mut rows = Vec::new();
-            for (label, value) in lines {
-                rows.push(Line::from(label).fg(MUTED));
-                rows.push(Line::from(value));
+        match &self.overlay {
+            Overlay::Details(scroll) => {
+                let inner = popup(f, 68, 18, "Session details");
+                let [body, help] = Layout::vertical([Min(1), Length(1)]).areas(inner);
+                let sent = bytes(sent);
+                let status = if online { "Online" } else { &self.error };
+                let fields = self
+                    .fields("Shared folder")
+                    .into_iter()
+                    .chain([("Sent", sent.as_str()), ("Status", status)]);
+                let rows: Vec<_> =
+                    fields.flat_map(|(k, v)| [Line::from(k).fg(MUTED), Line::from(v)]).collect();
+                let offset = (*scroll).min(rows.len().saturating_sub(body.height as usize));
+                f.render_widget(Paragraph::new(rows).scroll((offset as u16, 0)), body);
+                footer(f, help, "↑↓ scroll   Esc back");
             }
-            let offset = self
-                .details_scroll
-                .min(rows.len().saturating_sub(body.height as usize));
-            f.render_widget(Paragraph::new(rows).scroll((offset as u16, 0)), body);
-            footer(f, help, "↑↓ scroll   Esc back");
-        }
-        if let Some(index) = self.menu {
-            self.draw_menu(f, index);
-        }
-        if let Some(picker) = &self.picker {
-            picker.draw(f, std::path::Path::new(&self.share));
-        }
-        if self.confirming.is_some() {
-            let inner = popup(f, 46, 6, "Transfer in progress");
-            f.render_widget(
-                Paragraph::new("Stop the transfer and leave?\n\nEnter leave   Esc stay"),
-                inner,
-            );
+            Overlay::Actions(index) => self.draw_menu(f, *index),
+            Overlay::Picker(picker) => picker.draw(f, &self.share),
+            Overlay::Confirm(_) => {
+                let inner = popup(f, 46, 6, "Transfer in progress");
+                f.render_widget(
+                    Paragraph::new("Stop the transfer and leave?\n\nEnter leave   Esc stay"),
+                    inner,
+                );
+            }
+            _ => {}
         }
     }
 }

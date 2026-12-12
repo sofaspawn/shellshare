@@ -25,10 +25,7 @@ use crate::{
 };
 
 #[derive(Parser)]
-#[command(
-    version,
-    about = "Share files directly between peers on a trusted network"
-)]
+#[command(version, about = "Share files directly between peers on a trusted network")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -114,10 +111,7 @@ impl Peer {
             let mut next = Status::default();
             match transfer::scan(&self.share).await {
                 Ok(files) => {
-                    let req = Request::Register {
-                        port: addr.port(),
-                        files: files.clone(),
-                    };
+                    let req = Request::Register { port: addr.port(), files: files.clone() };
                     next.files = files;
                     if let Err(e) = tracker::update(&self.tracker, addr, req).await {
                         next.error = format!("Registration failed · {e:#}");
@@ -128,11 +122,7 @@ impl Peer {
             if *status.borrow() != next {
                 if !interactive {
                     if next.error.is_empty() {
-                        eprintln!(
-                            "Registered {} files with {}",
-                            next.files.len(),
-                            self.tracker
-                        );
+                        eprintln!("Registered {} files with {}", next.files.len(), self.tracker);
                     } else {
                         eprintln!("{}, retrying in 10s", next.error);
                     }
@@ -153,24 +143,16 @@ impl Peer {
             }
             Some(Action::Download { name, size }) => {
                 let catalog = tracker::list(&self.tracker).await?;
-                let mut found = catalog
-                    .iter()
-                    .filter(|(f, _)| &f.name == name && size.is_none_or(|n| n == f.size));
+                let mut found =
+                    catalog.iter().filter(|(f, _)| &f.name == name && size.is_none_or(|n| n == f.size));
                 let (entry, addrs) = found.next().context("file not found")?;
-                ensure!(
-                    found.next().is_none(),
-                    "multiple sizes available, specify --size"
-                );
+                ensure!(found.next().is_none(), "multiple sizes available, specify --size");
                 let progress = Progress::default();
                 tokio::select! {
                     result = transfer::download(&self.downloads,entry,addrs,&progress) => result?,
                     _ = shutdown() => anyhow::bail!("download interrupted"),
                 }
-                println!(
-                    "Saved {} ({} bytes)",
-                    self.downloads.join(name).display(),
-                    entry.size
-                );
+                println!("Saved {} ({} bytes)", self.downloads.join(name).display(), entry.size);
                 return Ok(());
             }
             _ => {}
@@ -180,9 +162,7 @@ impl Peer {
     }
 
     async fn serve(&self, terminal: Option<&mut ratatui::DefaultTerminal>) -> Result<ui::Exit> {
-        let listener = TcpListener::bind((self.bind, self.port))
-            .await
-            .context("binding peer")?;
+        let listener = TcpListener::bind((self.bind, self.port)).await.context("binding peer")?;
         let addr = listener.local_addr()?;
         fs::create_dir_all(&self.share).await?;
         if let Some(Action::Upload { path }) = &self.action {
@@ -198,10 +178,7 @@ impl Peer {
             eprintln!("Serving {} on {addr}", self.share.display());
         }
         let sent = Progress::default();
-        let (tx, rx) = watch::channel(Status {
-            error: "Connecting…".into(),
-            ..Status::default()
-        });
+        let (tx, rx) = watch::channel(Status { error: "Connecting…".into(), ..Status::default() });
         let result = tokio::select! {
             r = transfer::run(listener,self.share.clone(),sent.clone()) => r.map(|_|ui::Exit::Quit),
             r = self.announce(addr,tx,interactive,&rescan) => r.map(|_|ui::Exit::Quit),
@@ -221,9 +198,7 @@ impl Peer {
 async fn main() -> Result<()> {
     match Cli::parse().command {
         Some(Command::Tracker { bind, port }) => {
-            let listener = TcpListener::bind((bind, port))
-                .await
-                .context("binding tracker")?;
+            let listener = TcpListener::bind((bind, port)).await.context("binding tracker")?;
             eprintln!("Tracker listening on {}", listener.local_addr()?);
             tokio::select! {
                 r = tracker::run(listener) => r,

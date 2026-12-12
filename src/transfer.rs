@@ -30,40 +30,41 @@ impl Progress {
     }
 }
 
-pub async fn scan(root: &Path) -> Result<Vec<Entry>> {
-    let mut dir = fs::read_dir(root).await?;
-    let mut files = Vec::new();
+// One blocking task per directory, rather than one per metadata lookup.
+pub fn entries(root: &Path, browse: bool) -> Result<Vec<(bool, Entry)>> {
+    let mut entries = Vec::new();
     let mut budget = wire::FRAME;
-    while let Some(item) = dir.next_entry().await? {
-        let Ok(name) = item.file_name().into_string() else {
-            continue;
-        };
-        if !valid(&name) {
+    for item in std::fs::read_dir(root)? {
+        let item = item?;
+        let Ok(name) = item.file_name().into_string() else { continue };
+        if !browse && !valid(&name) {
             continue;
         }
-        let meta = match item.metadata().await {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+        let meta = match item.metadata() {
+            Err(e) if browse || e.kind() == std::io::ErrorKind::NotFound => continue,
             result => result?,
         };
-        if meta.is_file() {
-            budget = budget
-                .checked_sub(48 + 2 * name.len())
-                .context("too many shared files")?;
-            files.push(Entry {
-                name,
-                size: meta.len(),
-            });
+        let directory = meta.is_dir();
+        if directory && browse && !name.chars().any(char::is_control) || meta.is_file() && valid(&name) {
+            let entry = Entry { name, size: meta.len() };
+            if !browse {
+                budget = budget.checked_sub(entry.cost()).context("too many shared files")?;
+            }
+            entries.push((!directory, entry));
         }
     }
-    files.sort();
-    Ok(files)
+    entries.sort();
+    Ok(entries)
+}
+
+pub async fn scan(root: &Path) -> Result<Vec<Entry>> {
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || Ok(entries(&root, false)?.into_iter().map(|(_, f)| f).collect()))
+        .await?
 }
 
 async fn open(path: &Path) -> Result<(File, u64)> {
-    ensure!(
-        fs::symlink_metadata(path).await?.is_file(),
-        "expected a regular file"
-    );
+    ensure!(fs::symlink_metadata(path).await?.is_file(), "expected a regular file");
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -85,14 +86,10 @@ async fn copy_exact(
     let mut hash = blake3::Hasher::new();
     while left > 0 {
         let len = left.min(CHUNK as u64) as usize;
-        let n = timeout(IDLE, input.read(&mut buf[..len]))
-            .await
-            .context("read timeout")??;
+        let n = timeout(IDLE, input.read(&mut buf[..len])).await.context("read timeout")??;
         ensure!(n != 0, "truncated transfer ({left} bytes missing)");
         hash.update(&buf[..n]);
-        timeout(IDLE, output.write_all(&buf[..n]))
-            .await
-            .context("write timeout")??;
+        timeout(IDLE, output.write_all(&buf[..n])).await.context("write timeout")??;
         left -= n as u64;
         progress.0.fetch_add(n as u64, Ordering::Relaxed);
     }
@@ -117,19 +114,14 @@ async fn upload(mut stream: TcpStream, root: PathBuf, sent: Progress) -> Result<
 }
 
 pub async fn run(listener: TcpListener, root: PathBuf, sent: Progress) -> Result<()> {
-    wire::serve(listener, move |stream, _| {
-        upload(stream, root.clone(), sent.clone())
-    })
-    .await
+    wire::serve(listener, move |stream, _| upload(stream, root.clone(), sent.clone())).await
 }
 
 async fn stage(root: &Path) -> Result<(File, tempfile::TempPath)> {
     fs::create_dir_all(root).await?;
     let root = root.to_owned();
     let tmp = tokio::task::spawn_blocking(move || {
-        tempfile::Builder::new()
-            .prefix(".shellshare-")
-            .tempfile_in(root)
+        tempfile::Builder::new().prefix(".shellshare-").tempfile_in(root)
     })
     .await??;
     let (file, path) = tmp.into_parts();
@@ -139,22 +131,16 @@ async fn stage(root: &Path) -> Result<(File, tempfile::TempPath)> {
 async fn publish(file: File, temp: tempfile::TempPath, dest: &Path) -> Result<()> {
     file.sync_all().await?;
     drop(file);
-    temp.persist_noclobber(dest)
-        .with_context(|| format!("cannot save {}", dest.display()))?;
+    temp.persist_noclobber(dest).with_context(|| format!("cannot save {}", dest.display()))?;
     Ok(())
 }
 
 pub async fn import(source: &Path, root: &Path, progress: &Progress) -> Result<()> {
-    let name = source
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| valid(s))
-        .context("unsupported filename")?;
+    let name =
+        source.file_name().and_then(|s| s.to_str()).filter(|s| valid(s)).context("unsupported filename")?;
     let dest = root.join(name);
     let (input, size) = open(source).await?;
-    if fs::try_exists(&dest).await?
-        && fs::canonicalize(source).await? == fs::canonicalize(&dest).await?
-    {
+    if fs::try_exists(&dest).await? && fs::canonicalize(source).await? == fs::canonicalize(&dest).await? {
         return Ok(());
     }
     let (mut output, temp) = stage(root).await?;
@@ -162,12 +148,7 @@ pub async fn import(source: &Path, root: &Path, progress: &Progress) -> Result<(
     publish(output, temp, &dest).await
 }
 
-async fn receive(
-    addr: SocketAddr,
-    entry: &Entry,
-    output: &mut File,
-    progress: &Progress,
-) -> Result<()> {
+async fn receive(addr: SocketAddr, entry: &Entry, output: &mut File, progress: &Progress) -> Result<()> {
     let (mut stream, Reply::File(size)) =
         wire::request(&addr.to_string(), Request::Get(entry.name.clone())).await?
     else {
@@ -176,26 +157,15 @@ async fn receive(
     ensure!(size == entry.size, "size changed, refresh the catalog");
     let digest = copy_exact(&mut stream, output, size, progress).await?;
     let mut trailer = [0; 32];
-    timeout(IDLE, stream.read_exact(&mut trailer))
-        .await
-        .context("checksum timeout")??;
+    timeout(IDLE, stream.read_exact(&mut trailer)).await.context("checksum timeout")??;
     ensure!(digest.as_bytes() == &trailer, "checksum mismatch");
     Ok(())
 }
 
-pub async fn download(
-    root: &Path,
-    entry: &Entry,
-    sources: &[SocketAddr],
-    progress: &Progress,
-) -> Result<()> {
+pub async fn download(root: &Path, entry: &Entry, sources: &[SocketAddr], progress: &Progress) -> Result<()> {
     ensure!(valid(&entry.name), "invalid filename");
     let dest = root.join(&entry.name);
-    ensure!(
-        !fs::try_exists(&dest).await?,
-        "{} already exists",
-        dest.display()
-    );
+    ensure!(!fs::try_exists(&dest).await?, "{} already exists", dest.display());
     let mut last = None;
     for &addr in sources {
         progress.0.store(0, Ordering::Relaxed);
@@ -205,7 +175,5 @@ pub async fn download(
             Err(e) => last = Some(e.context(format!("from {addr}"))),
         }
     }
-    Err(last
-        .unwrap_or_else(|| anyhow::anyhow!("no sources"))
-        .context("all sources failed"))
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("no sources")).context("all sources failed"))
 }
