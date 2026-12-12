@@ -15,7 +15,6 @@ use clap::{Parser, Subcommand};
 use tokio::{
     fs,
     net::TcpListener,
-    sync::watch,
     time::{sleep, timeout},
 };
 
@@ -44,7 +43,7 @@ enum Command {
     Peer(Peer),
 }
 
-#[derive(clap::Args, Clone)]
+#[derive(clap::Args)]
 struct Peer {
     /// Local listening port (0 selects a free port)
     #[arg(short, long, default_value = "0")]
@@ -62,7 +61,7 @@ struct Peer {
     action: Option<Action>,
 }
 
-#[derive(Subcommand, Clone)]
+#[derive(Subcommand)]
 enum Action {
     /// Advertise and serve the shared directory without a TUI
     Serve,
@@ -100,36 +99,33 @@ async fn shutdown() -> std::io::Result<()> {
 }
 
 impl Peer {
-    async fn announce(
-        &self,
-        addr: SocketAddr,
-        status: watch::Sender<Status>,
-        interactive: bool,
-        rescan: &tokio::sync::Notify,
-    ) -> Result<()> {
+    async fn register(&self, addr: SocketAddr) -> Status {
+        let files = match transfer::scan(&self.share).await {
+            Ok(files) => files,
+            Err(e) => return Status { files: vec![], error: format!("Scan failed · {e:#}") },
+        };
+        let req = Request::Register { port: addr.port(), files: files.clone() };
+        let error = match tracker::update(&self.tracker, addr, req).await {
+            Ok(()) => String::new(),
+            Err(e) => format!("Registration failed · {e:#}"),
+        };
+        Status { files, error }
+    }
+
+    async fn headless(&self, addr: SocketAddr) -> Result<ui::Exit> {
+        eprintln!("Serving {} on {addr}", self.share.display());
+        let mut previous = None;
         loop {
-            let mut next = Status::default();
-            match transfer::scan(&self.share).await {
-                Ok(files) => {
-                    let req = Request::Register { port: addr.port(), files: files.clone() };
-                    next.files = files;
-                    if let Err(e) = tracker::update(&self.tracker, addr, req).await {
-                        next.error = format!("Registration failed · {e:#}");
-                    }
+            let next = self.register(addr).await;
+            if previous.as_ref() != Some(&next) {
+                if next.error.is_empty() {
+                    eprintln!("Registered {} files with {}", next.files.len(), self.tracker);
+                } else {
+                    eprintln!("{}, retrying in 10s", next.error);
                 }
-                Err(e) => next.error = format!("Scan failed · {e:#}"),
+                previous = Some(next);
             }
-            if *status.borrow() != next {
-                if !interactive {
-                    if next.error.is_empty() {
-                        eprintln!("Registered {} files with {}", next.files.len(), self.tracker);
-                    } else {
-                        eprintln!("{}, retrying in 10s", next.error);
-                    }
-                }
-                status.send_replace(next);
-            }
-            tokio::select! { _ = sleep(tracker::RENEW) => {}, _ = rescan.notified() => {} }
+            sleep(tracker::RENEW).await;
         }
     }
 
@@ -143,8 +139,7 @@ impl Peer {
             }
             Some(Action::Download { name, size }) => {
                 let catalog = tracker::list(&self.tracker).await?;
-                let mut found =
-                    catalog.iter().filter(|(f, _)| &f.name == name && size.is_none_or(|n| n == f.size));
+                let mut found = catalog.iter().filter(|(f, _)| &f.name == name && size.is_none_or(|n| n == f.size));
                 let (entry, addrs) = found.next().context("file not found")?;
                 ensure!(found.next().is_none(), "multiple sizes available, specify --size");
                 let progress = Progress::default();
@@ -172,30 +167,26 @@ impl Peer {
                 _ = shutdown() => anyhow::bail!("import interrupted"),
             }
         }
-        let interactive = terminal.is_some();
-        let rescan = tokio::sync::Notify::new();
-        if !interactive {
-            eprintln!("Serving {} on {addr}", self.share.display());
-        }
         let sent = Progress::default();
-        let (tx, rx) = watch::channel(Status { error: "Connecting…".into(), ..Status::default() });
+        let server = transfer::run(listener, self.share.clone(), sent.clone());
         let result = tokio::select! {
-            r = transfer::run(listener,self.share.clone(),sent.clone()) => r.map(|_|ui::Exit::Quit),
-            r = self.announce(addr,tx,interactive,&rescan) => r.map(|_|ui::Exit::Quit),
-            r = async {ui::interact(terminal.unwrap(),self,addr,rx,sent.clone(),&rescan).await}, if interactive => r,
+            r = server => r.map(|_|ui::Exit::Quit),
+            r = async {match terminal {
+                Some(term)=>ui::interact(term,self,addr,sent).await,
+                None=>self.headless(addr).await,
+            }}=>r,
             r = shutdown() => r.map(|_|ui::Exit::Quit).map_err(Into::into),
         };
-        let _ = timeout(
-            Duration::from_secs(1),
-            tracker::update(&self.tracker, addr, Request::Leave { port: addr.port() }),
-        )
-        .await;
+        let _ =
+            timeout(Duration::from_secs(1), tracker::update(&self.tracker, addr, Request::Leave { port: addr.port() }))
+                .await;
         result
     }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let tty = stdin().is_terminal() && stdout().is_terminal();
     match Cli::parse().command {
         Some(Command::Tracker { bind, port }) => {
             let listener = TcpListener::bind((bind, port)).await.context("binding tracker")?;
@@ -205,17 +196,10 @@ async fn main() -> Result<()> {
                 r = shutdown() => Ok(r?),
             }
         }
-        Some(Command::Peer(peer))
-            if peer.action.is_none() && stdin().is_terminal() && stdout().is_terminal() =>
-        {
-            ui::run(Some(peer)).await
-        }
+        Some(Command::Peer(peer)) if peer.action.is_none() && tty => ui::run(Some(peer)).await,
         Some(Command::Peer(peer)) => peer.run().await,
         None => {
-            ensure!(
-                stdin().is_terminal() && stdout().is_terminal(),
-                "interactive mode needs a terminal; use peer serve or tracker for headless operation"
-            );
+            ensure!(tty, "interactive mode needs a terminal; use peer serve or tracker for headless operation");
             ui::run(None).await
         }
     }

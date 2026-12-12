@@ -178,8 +178,7 @@ impl View {
             return;
         }
         let height = list.height as usize;
-        self.offset =
-            self.offset.min(index).max((index + 1).saturating_sub(height)).min(count.saturating_sub(height));
+        self.offset = self.offset.min(index).max((index + 1).saturating_sub(height)).min(count.saturating_sub(height));
         for (i, file) in self.rows.iter().enumerate().skip(self.offset).take(height) {
             let number = if sources { self.catalog[file].len().to_string() } else { String::new() };
             let y = list.y + (i - self.offset) as u16;
@@ -191,12 +190,7 @@ impl View {
     }
 
     fn fields(&self, folder: &'static str) -> [(&'static str, &str); 4] {
-        [
-            ("Tracker", &self.tracker),
-            ("Listening", &self.peer),
-            (folder, &self.share),
-            ("Downloads", &self.downloads),
-        ]
+        [("Tracker", &self.tracker), ("Listening", &self.peer), (folder, &self.share), ("Downloads", &self.downloads)]
     }
 
     fn details(&self, f: &mut Frame, area: Rect) {
@@ -266,10 +260,7 @@ impl View {
             let ratio = (n as f64 / d.file.size.max(1) as f64).min(1.);
             let rate = (n as f64 / d.start.elapsed().as_secs_f64().max(0.1)) as u64;
             let verb = if d.importing { "Sharing" } else { "Downloading" };
-            f.render_widget(
-                Line::from(format!(" {verb}  {:.0}%  {}", ratio * 100., d.file.name)).fg(ACCENT),
-                message,
-            );
+            f.render_widget(Line::from(format!(" {verb}  {:.0}%  {}", ratio * 100., d.file.name)).fg(ACCENT), message);
             f.render_widget(
                 Gauge::default()
                     .ratio(ratio)
@@ -316,12 +307,9 @@ impl View {
                 let [body, help] = Layout::vertical([Min(1), Length(1)]).areas(inner);
                 let sent = bytes(sent);
                 let status = if online { "Online" } else { &self.error };
-                let fields = self
-                    .fields("Shared folder")
-                    .into_iter()
-                    .chain([("Sent", sent.as_str()), ("Status", status)]);
-                let rows: Vec<_> =
-                    fields.flat_map(|(k, v)| [Line::from(k).fg(MUTED), Line::from(v)]).collect();
+                let fields =
+                    self.fields("Shared folder").into_iter().chain([("Sent", sent.as_str()), ("Status", status)]);
+                let rows: Vec<_> = fields.flat_map(|(k, v)| [Line::from(k).fg(MUTED), Line::from(v)]).collect();
                 let offset = (*scroll).min(rows.len().saturating_sub(body.height as usize));
                 f.render_widget(Paragraph::new(rows).scroll((offset as u16, 0)), body);
                 footer(f, help, "↑↓ scroll   Esc back");
@@ -330,10 +318,7 @@ impl View {
             Overlay::Picker(picker) => picker.draw(f, &self.share),
             Overlay::Confirm(_) => {
                 let inner = popup(f, 46, 6, "Transfer in progress");
-                f.render_widget(
-                    Paragraph::new("Stop the transfer and leave?\n\nEnter leave   Esc stay"),
-                    inner,
-                );
+                f.render_widget(Paragraph::new("Stop the transfer and leave?\n\nEnter leave   Esc stay"), inner);
             }
             _ => {}
         }

@@ -30,37 +30,41 @@ impl Progress {
     }
 }
 
-// One blocking task per directory, rather than one per metadata lookup.
-pub fn entries(root: &Path, browse: bool) -> Result<Vec<(bool, Entry)>> {
-    let mut entries = Vec::new();
+// Scan in one blocking task. The picker also requests directory names.
+pub fn entries(root: &Path, mut folders: Option<&mut Vec<String>>) -> Result<Vec<Entry>> {
+    let mut files = Vec::new();
     let mut budget = wire::FRAME;
     for item in std::fs::read_dir(root)? {
         let item = item?;
         let Ok(name) = item.file_name().into_string() else { continue };
-        if !browse && !valid(&name) {
+        let valid_file = valid(&name);
+        if folders.is_none() && !valid_file {
             continue;
         }
         let meta = match item.metadata() {
-            Err(e) if browse || e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if folders.is_some() || e.kind() == std::io::ErrorKind::NotFound => continue,
             result => result?,
         };
-        let directory = meta.is_dir();
-        if directory && browse && !name.chars().any(char::is_control) || meta.is_file() && valid(&name) {
+        if meta.is_file() && valid_file {
             let entry = Entry { name, size: meta.len() };
-            if !browse {
+            if folders.is_none() {
                 budget = budget.checked_sub(entry.cost()).context("too many shared files")?;
             }
-            entries.push((!directory, entry));
+            files.push(entry);
+        } else if let Some(dirs) = folders.as_mut()
+            && meta.is_dir()
+            && !name.chars().any(char::is_control)
+        {
+            dirs.push(name);
         }
     }
-    entries.sort();
-    Ok(entries)
+    files.sort();
+    Ok(files)
 }
 
 pub async fn scan(root: &Path) -> Result<Vec<Entry>> {
     let root = root.to_owned();
-    tokio::task::spawn_blocking(move || Ok(entries(&root, false)?.into_iter().map(|(_, f)| f).collect()))
-        .await?
+    tokio::task::spawn_blocking(move || entries(&root, None)).await?
 }
 
 async fn open(path: &Path) -> Result<(File, u64)> {
@@ -120,10 +124,8 @@ pub async fn run(listener: TcpListener, root: PathBuf, sent: Progress) -> Result
 async fn stage(root: &Path) -> Result<(File, tempfile::TempPath)> {
     fs::create_dir_all(root).await?;
     let root = root.to_owned();
-    let tmp = tokio::task::spawn_blocking(move || {
-        tempfile::Builder::new().prefix(".shellshare-").tempfile_in(root)
-    })
-    .await??;
+    let tmp = tokio::task::spawn_blocking(move || tempfile::Builder::new().prefix(".shellshare-").tempfile_in(root))
+        .await??;
     let (file, path) = tmp.into_parts();
     Ok((File::from_std(file), path))
 }
@@ -136,8 +138,7 @@ async fn publish(file: File, temp: tempfile::TempPath, dest: &Path) -> Result<()
 }
 
 pub async fn import(source: &Path, root: &Path, progress: &Progress) -> Result<()> {
-    let name =
-        source.file_name().and_then(|s| s.to_str()).filter(|s| valid(s)).context("unsupported filename")?;
+    let name = source.file_name().and_then(|s| s.to_str()).filter(|s| valid(s)).context("unsupported filename")?;
     let dest = root.join(name);
     let (input, size) = open(source).await?;
     if fs::try_exists(&dest).await? && fs::canonicalize(source).await? == fs::canonicalize(&dest).await? {
@@ -149,8 +150,7 @@ pub async fn import(source: &Path, root: &Path, progress: &Progress) -> Result<(
 }
 
 async fn receive(addr: SocketAddr, entry: &Entry, output: &mut File, progress: &Progress) -> Result<()> {
-    let (mut stream, Reply::File(size)) =
-        wire::request(&addr.to_string(), Request::Get(entry.name.clone())).await?
+    let (mut stream, Reply::File(size)) = wire::request(&addr.to_string(), Request::Get(entry.name.clone())).await?
     else {
         bail!("expected file header")
     };

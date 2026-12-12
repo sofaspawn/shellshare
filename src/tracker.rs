@@ -53,9 +53,9 @@ impl Index {
                 self.0.remove(&addr);
                 Reply::Ok
             }
-            Request::List => Reply::Catalog(
-                self.0.iter().map(|(&addr, v)| Peer { addr, files: v.files.clone() }).collect(),
-            ),
+            Request::List => {
+                Reply::Catalog(self.0.iter().map(|(&addr, v)| Peer { addr, files: v.files.clone() }).collect())
+            }
             _ => Reply::Error("expected tracker request".into()),
         }
     }

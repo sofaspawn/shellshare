@@ -14,14 +14,10 @@ use ratatui::{
     widgets::{Block, BorderType, Clear, Gauge, Paragraph, Wrap},
 };
 use std::path::PathBuf;
-use tokio::{
-    sync::{Notify, watch},
-    task::JoinHandle,
-    time::{Interval, interval},
-};
+use tokio::{task::JoinHandle, time::interval};
 
 use crate::{
-    Peer, Status,
+    Peer,
     tracker::{self, Catalog},
     transfer::{self, Progress},
     wire::Entry,
@@ -68,7 +64,7 @@ impl Drop for Transfer {
 #[derive(Default)]
 struct View {
     catalog: Catalog,
-    local: Vec<Entry>,
+    local: crate::Status,
     shared: bool,
     filter: String,
     cursor: usize,
@@ -78,6 +74,8 @@ struct View {
     error: String,
     active: Option<Transfer>,
     overlay: Overlay,
+    rescan: bool,
+    refresh: bool,
     share: String,
     downloads: String,
     tracker: String,
@@ -130,7 +128,7 @@ impl View {
     fn rebuild(&mut self, reset: bool) {
         let matches = |f: &&Entry| self.filter.is_empty() || f.name.to_lowercase().contains(&self.filter);
         let rows: Vec<_> = if self.shared {
-            self.local.iter().filter(matches).cloned().collect()
+            self.local.files.iter().filter(matches).cloned().collect()
         } else {
             self.catalog.keys().filter(matches).cloned().collect()
         };
@@ -138,9 +136,7 @@ impl View {
         self.cursor = if reset {
             0
         } else {
-            prev.and_then(|f| rows.binary_search(f).ok())
-                .unwrap_or(self.cursor)
-                .min(rows.len().saturating_sub(1))
+            prev.and_then(|f| rows.binary_search(f).ok()).unwrap_or(self.cursor).min(rows.len().saturating_sub(1))
         };
         self.rows = rows;
         if self.rows.is_empty() {
@@ -164,14 +160,14 @@ impl View {
         self.active = Some(Transfer { importing, task, file, progress, start: Instant::now() });
     }
 
-    async fn finish(&mut self, peer: &Peer, cancel: bool, rescan: &Notify) -> Result<()> {
+    async fn finish(&mut self, peer: &Peer, cancel: bool) -> Result<()> {
         let Some(mut d) = self.active.take() else { return Ok(()) };
         if cancel {
             d.task.abort();
         }
         self.message = match (&mut d.task).await {
             Ok(Ok(())) if d.importing => {
-                rescan.notify_one();
+                self.rescan = true;
                 format!("Shared {}", d.file.name)
             }
             Ok(Ok(())) => format!("Saved {}", peer.downloads.join(&d.file.name).display()),
@@ -182,124 +178,91 @@ impl View {
         Ok(())
     }
 
-    async fn key(
-        &mut self,
-        key: KeyEvent,
-        peer: &Peer,
-        refresh: &mut Interval,
-        rescan: &Notify,
-    ) -> Result<Option<Exit>> {
+    async fn key(&mut self, key: KeyEvent, peer: &Peer) -> Result<Option<Exit>> {
+        use Overlay::*;
         if interrupt(key) {
             return Ok(Some(Exit::Quit));
         }
         let mut code = key.code;
-        match &mut self.overlay {
-            Overlay::Details(scroll) => {
-                match code {
-                    Esc | Enter | Char('i') => self.overlay = Overlay::Files,
-                    Down => *scroll = (*scroll + 1).min(12),
-                    Up => *scroll = scroll.saturating_sub(1),
-                    _ => {}
-                }
+        if let Actions(i) = self.overlay {
+            let actions = self.actions();
+            if code != Enter {
+                let mut next = i;
+                cycle(&mut next, actions.len(), code);
+                self.overlay = match code {
+                    Esc | Char('m') | Char('?') => Files,
+                    _ => Actions(next),
+                };
                 return Ok(None);
             }
-            Overlay::Confirm(exit) => {
-                match code {
-                    Enter => return Ok(Some(*exit)),
-                    Esc => self.overlay = Overlay::Files,
-                    _ => {}
-                }
+            code = actions[i].0;
+            if self.disabled(code) {
                 return Ok(None);
             }
-            Overlay::Picker(picker) => {
-                match picker.key(code) {
+            self.overlay = Files;
+        }
+        match (&mut self.overlay, code) {
+            (Confirm(exit), Enter) => return Ok(Some(*exit)),
+            (Details(_), Esc | Enter | Char('i')) | (Confirm(_), Esc) => self.overlay = Files,
+            (Details(n), Down) => *n = (*n + 1).min(12),
+            (Details(n), Up) => *n = n.saturating_sub(1),
+            (Picker(picker), key) => {
+                match picker.key(key) {
                     Pick::Stay => return Ok(None),
                     Pick::Share(path, file) => self.start(peer, file, Some(path)),
                     Pick::Close => {}
                 }
-                self.overlay = Overlay::Files;
-                return Ok(None);
+                self.overlay = Files;
             }
-            Overlay::Search => {
-                match code {
+            (Search, key) => {
+                match key {
                     Esc => {
-                        self.overlay = Overlay::Files;
+                        self.overlay = Files;
                         self.filter.clear();
                     }
-                    Enter => self.overlay = Overlay::Files,
+                    Enter => self.overlay = Files,
                     Backspace => {
                         self.filter.pop();
                     }
-                    Char(c) if !c.is_control() && self.filter.len() < 255 => {
-                        self.filter.extend(c.to_lowercase())
-                    }
+                    Char(c) if !c.is_control() && self.filter.len() < 255 => self.filter.extend(c.to_lowercase()),
                     _ => return Ok(None),
                 }
                 self.rebuild(true);
-                return Ok(None);
             }
-            Overlay::Actions(index) => {
-                let mut i = *index;
-                let actions = self.actions();
-                match code {
-                    Enter => {
-                        code = actions[i].0;
-                        if self.disabled(code) {
-                            return Ok(None);
-                        }
-                        self.overlay = Overlay::Files;
-                    }
-                    Esc | Char('m') | Char('?') => {
-                        self.overlay = Overlay::Files;
-                        return Ok(None);
-                    }
-                    _ => {
-                        cycle(&mut i, actions.len(), code);
-                        self.overlay = Overlay::Actions(i);
-                        return Ok(None);
-                    }
-                }
-            }
-            Overlay::Files => {}
-        }
-        match code {
-            Char('q') | Char('h') => {
+            (Files, Char('q') | Char('h')) => {
                 let exit = if code == Char('q') { Exit::Quit } else { Exit::Home };
                 if self.active.is_none() {
                     return Ok(Some(exit));
                 }
-                self.overlay = Overlay::Confirm(exit);
+                self.overlay = Confirm(exit);
             }
-            Char('m') | Char('?') | F(1) => self.overlay = Overlay::Actions(0),
-            Char('i') => self.overlay = Overlay::Details(0),
-            Enter if self.active.is_some() => self.message = "A transfer is in progress".into(),
-            Char('u') if self.active.is_some() => {}
-            Char('u') | Enter if self.shared || code == Char('u') => {
-                self.overlay = Overlay::Picker(Picker::open())
-            }
-            Enter => {
+            (Files, Char('m') | Char('?') | F(1)) => self.overlay = Actions(0),
+            (Files, Char('i')) => self.overlay = Details(0),
+            (Files, Enter) if self.active.is_some() => self.message = "A transfer is in progress".into(),
+            (Files, Enter) if !self.shared => {
                 if let Some(file) = self.rows.get(self.cursor) {
                     self.start(peer, file.clone(), None)
                 }
             }
-            Char('r') => {
-                rescan.notify_one();
-                refresh.reset_immediately();
+            (Files, Char('u') | Enter) if self.active.is_none() => self.overlay = Picker(picker::Picker::open()),
+            (Files, Char('r')) => {
+                self.rescan = true;
+                self.refresh = true;
                 self.message = "Refresh requested".into();
             }
-            Char('/') => self.overlay = Overlay::Search,
-            Esc if self.filter.is_empty() => self.overlay = Overlay::Actions(0),
-            Esc => {
+            (Files, Char('/')) => self.overlay = Search,
+            (Files, Esc) if self.filter.is_empty() => self.overlay = Actions(0),
+            (Files, Esc | Tab | BackTab | Left | Right) => {
+                let switch = code != Esc;
+                if switch {
+                    self.shared = !self.shared;
+                }
                 self.filter.clear();
-                self.rebuild(false);
+                self.rebuild(switch);
             }
-            Tab | BackTab | Left | Right => {
-                self.filter.clear();
-                self.shared = !self.shared;
-                self.rebuild(true);
-            }
-            Char('x') => self.finish(peer, true, rescan).await?,
-            _ => move_cursor(&mut self.cursor, self.rows.len(), code),
+            (Files, Char('x')) => self.finish(peer, true).await?,
+            (Files, key) => move_cursor(&mut self.cursor, self.rows.len(), key),
+            _ => {}
         }
         Ok(None)
     }
@@ -321,14 +284,7 @@ pub async fn run(initial: Option<Peer>) -> Result<()> {
     }
 }
 
-pub async fn interact(
-    terminal: &mut DefaultTerminal,
-    peer: &Peer,
-    addr: SocketAddr,
-    mut rx: watch::Receiver<Status>,
-    sent: Progress,
-    rescan: &tokio::sync::Notify,
-) -> Result<Exit> {
+pub async fn interact(terminal: &mut DefaultTerminal, peer: &Peer, addr: SocketAddr, sent: Progress) -> Result<Exit> {
     let mut app = View {
         message: "Ready".into(),
         share: peer.share.display().to_string(),
@@ -341,7 +297,9 @@ pub async fn interact(
     let mut refresh = interval(Duration::from_secs(5));
     let mut query = None;
     let mut listing_error = String::new();
-    let mut registration_error = "Connecting…".to_owned();
+    app.local.error = "Connecting…".into();
+    let mut renew = interval(tracker::RENEW);
+    let mut announce = None;
     let mut last_sent = 0;
     let mut dirty = true;
     loop {
@@ -361,17 +319,21 @@ pub async fn interact(
                 }
                 dirty = true;
             }
-            Ok(()) = rx.changed() => {
-                let status = rx.borrow_and_update();
-                app.local.clone_from(&status.files);
-                registration_error.clone_from(&status.error);
-                if app.shared { app.rebuild(false); }
-                refresh.reset_immediately();
-                dirty = true;
+            _=renew.tick(), if announce.is_none()=>announce=Some(Box::pin(peer.register(addr))),
+            next = async {announce.as_mut().unwrap().await}, if announce.is_some() => {
+                announce=None;
+                renew.reset();
+                if app.local != next {
+                    app.local = next;
+                    if app.shared {app.rebuild(false);}
+                    refresh.reset_immediately();
+                    dirty=true;
+                }
+
             }
             _ = ticker.tick() => {
                 if app.active.as_ref().is_some_and(|d| d.task.is_finished()) {
-                    app.finish(peer, false,rescan).await?;
+                    app.finish(peer,false).await?;
                     dirty = true;
                 }
                 if let Overlay::Picker(picker)=&mut app.overlay && picker.update().await? {dirty=true;}
@@ -379,13 +341,18 @@ pub async fn interact(
                     if !event::poll(Duration::ZERO)? { break }
                     dirty = true;
                     if let Some(key) = read_key()?
-                        && let Some(exit)=app.key(key, peer, &mut refresh,rescan).await? {
+                        && let Some(exit)=app.key(key,peer).await? {
                         return Ok(exit)
                     }
                 }
+                if app.rescan && announce.is_none() {
+                    renew.reset_immediately();
+                    app.rescan=false;
+                }
+                if std::mem::take(&mut app.refresh) { refresh.reset_immediately(); }
                 if dirty || app.active.is_some() || last_sent != sent.bytes() {
                     last_sent = sent.bytes();
-                    app.error.clone_from(if listing_error.is_empty() {&registration_error} else {&listing_error});
+                    app.error.clone_from(if listing_error.is_empty() {&app.local.error} else {&listing_error});
                     terminal.draw(|f|app.draw(f,last_sent))?;
                     dirty = false;
                 }
@@ -411,11 +378,9 @@ mod tests {
             action: None,
         };
         let mut view = View { message: "Saved report".into(), ..View::default() };
-        let mut refresh = interval(Duration::from_secs(5));
-        let rescan = tokio::sync::Notify::new();
         let mut terminal = Terminal::new(TestBackend::new(40, 12))?;
         for key in [Char('m'), Enter, Char('m'), Down, Enter, Char('q'), Enter] {
-            view.key(KeyEvent::new(key, KeyModifiers::NONE), &peer, &mut refresh, &rescan).await?;
+            view.key(KeyEvent::new(key, KeyModifiers::NONE), &peer).await?;
             terminal.draw(|f| view.draw(f, 0))?;
         }
         assert!(view.shared);

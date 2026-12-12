@@ -82,8 +82,7 @@ impl Launcher {
             peer.tracker = SocketAddr::new(bind, port).to_string();
         } else {
             ensure!(
-                v[2].rsplit_once(':')
-                    .is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok_and(|p| p > 0)),
+                v[2].rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok_and(|p| p > 0)),
                 "Enter tracker host:port"
             );
         }
@@ -106,10 +105,7 @@ impl Launcher {
         ])
         .areas(panel);
         f.render_widget(
-            Line::from(vec![
-                "  ⇄  Shellshare  ".bg(ACCENT).fg(INK).bold(),
-                "   Peer-to-peer files".fg(MUTED),
-            ]),
+            Line::from(vec!["  ⇄  Shellshare  ".bg(ACCENT).fg(INK).bold(), "   Peer-to-peer files".fg(MUTED)]),
             brand,
         );
         let title = if self.setup.is_some() { MENU[self.choice].0 } else { "Start a session" };
@@ -131,12 +127,8 @@ impl Launcher {
                     selected = lines.len();
                 }
                 let suffix = if edit.is_some() { "▏" } else { "" };
-                let text = format!(
-                    "{:<16} {}{}",
-                    FIELDS[id].0,
-                    tail(value, inner.width.saturating_sub(23) as usize),
-                    suffix
-                );
+                let text =
+                    format!("{:<16} {}{}", FIELDS[id].0, tail(value, inner.width.saturating_sub(23) as usize), suffix);
                 lines.push(menu_line(&text, focused));
             }
             if !compact {
@@ -177,7 +169,6 @@ impl Launcher {
     }
 
     fn key(&mut self, key: KeyEvent) -> Option<Choice> {
-        use KeyCode::*;
         self.error.clear();
         if interrupt(key) {
             return Some(Choice::Quit);
@@ -326,7 +317,6 @@ pub(super) async fn launch(terminal: &mut DefaultTerminal, mut initial: Option<P
 #[cfg(test)]
 mod tests {
     use super::*;
-    use KeyCode::*;
 
     fn press(app: &mut Launcher, code: KeyCode) -> Option<Choice> {
         app.key(KeyEvent::new(code, KeyModifiers::NONE))

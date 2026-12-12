@@ -1,10 +1,10 @@
 use super::*;
-use std::path::PathBuf;
 
 #[derive(Default)]
 pub(super) struct Picker {
     path: PathBuf,
-    entries: Vec<(bool, Entry)>,
+    folders: Vec<String>,
+    files: Vec<Entry>,
     cursor: usize,
     confirm: bool,
     loading: Option<JoinHandle<Result<Self>>>,
@@ -21,11 +21,13 @@ impl Picker {
     fn load(&mut self, path: PathBuf) {
         self.loading = Some(tokio::task::spawn_blocking(move || {
             let path = path.canonicalize()?;
-            let mut entries = transfer::entries(&path, true)?;
+            let mut folders = Vec::new();
+            let files = transfer::entries(&path, Some(&mut folders))?;
+            folders.sort();
             if path.parent().is_some() {
-                entries.insert(0, (false, Entry { name: "..".into(), size: 0 }));
+                folders.insert(0, "..".into());
             }
-            Ok(Self { path, entries, ..Self::default() })
+            Ok(Self { path, folders, files, ..Self::default() })
         }));
     }
 
@@ -51,30 +53,23 @@ impl Picker {
         self.error.clear();
         match key {
             Backspace | Left => self.load(self.path.join("..")),
-            Enter | Right => match self.entries.get(self.cursor) {
-                Some((false, dir)) => self.load(self.path.join(&dir.name)),
-                Some((true, file)) if self.confirm => {
-                    return Pick::Share(self.path.join(&file.name), file.clone());
-                }
-                Some(_) => self.confirm = true,
-                None => {}
-            },
-            _ => move_cursor(&mut self.cursor, self.entries.len(), key),
+            Enter | Right if self.cursor < self.folders.len() => self.load(self.path.join(&self.folders[self.cursor])),
+            Enter if self.confirm => {
+                let file = self.files[self.cursor - self.folders.len()].clone();
+                return Pick::Share(self.path.join(&file.name), file);
+            }
+            Enter | Right => self.confirm = !self.files.is_empty(),
+            _ => move_cursor(&mut self.cursor, self.folders.len() + self.files.len(), key),
         }
         Pick::Stay
     }
 
     pub fn draw(&self, f: &mut Frame, share: &str) {
-        let area =
-            if self.confirm { popup(f, 64, 12, "Confirm sharing") } else { popup(f, 78, 23, "Share a file") };
-        let [dir, body, notice, keys] =
-            Layout::vertical([Length(1), Min(1), Length(1), Length(1)]).areas(area);
-        f.render_widget(
-            Line::from(tail(&self.path.display().to_string(), dir.width as usize)).fg(ACCENT),
-            dir,
-        );
+        let area = if self.confirm { popup(f, 64, 12, "Confirm sharing") } else { popup(f, 78, 23, "Share a file") };
+        let [dir, body, notice, keys] = Layout::vertical([Length(1), Min(1), Length(1), Length(1)]).areas(area);
+        f.render_widget(Line::from(tail(&self.path.display().to_string(), dir.width as usize)).fg(ACCENT), dir);
         let help = if self.confirm {
-            let Entry { name, size } = &self.entries[self.cursor].1;
+            let Entry { name, size } = &self.files[self.cursor - self.folders.len()];
             let text = format!(
                 "Share {name} ({})?\n\nA copy in {} will be available to anyone who can reach this peer.",
                 bytes(*size),
@@ -87,15 +82,13 @@ impl Picker {
             let lines = if self.loading.is_some() {
                 vec![Line::from("Reading folder…")]
             } else {
-                self.entries
-                    .iter()
+                let dirs = self.folders.iter().map(|s| (s, "/"));
+                let files = self.files.iter().map(|e| (&e.name, ""));
+                dirs.chain(files)
                     .enumerate()
                     .skip(offset)
                     .take(body.height as usize)
-                    .map(|(i, (file, entry))| {
-                        let suffix = if *file { "" } else { "/" };
-                        menu_line(&format!("{}{suffix}", entry.name), i == self.cursor)
-                    })
+                    .map(|(i, (name, suffix))| menu_line(&format!("{name}{suffix}"), i == self.cursor))
                     .collect()
             };
             f.render_widget(Paragraph::new(lines), body);

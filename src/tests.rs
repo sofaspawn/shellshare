@@ -124,8 +124,7 @@ async fn cancel_stalled_download_removes_partial_file() -> Result<()> {
     let (listener, addr) = listen().await;
     let entry = Entry { name: "partial".into(), size: 100 };
     let root = dest.path().to_owned();
-    let task =
-        tokio::spawn(async move { transfer::download(&root, &entry, &[addr], &Progress::default()).await });
+    let task = tokio::spawn(async move { transfer::download(&root, &entry, &[addr], &Progress::default()).await });
     let (mut stream, _) = timeout(Duration::from_secs(3), listener.accept()).await??;
     let _: Request = wire::recv(&mut stream).await?;
     wire::send(&mut stream, &Reply::File(100)).await?;
