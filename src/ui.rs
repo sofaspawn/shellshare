@@ -81,6 +81,7 @@ struct View {
     listing_error: String,
     active: Option<Transfer>,
     overlay: Overlay,
+    action_hint: Option<&'static str>,
     rescan: std::sync::Arc<Notify>,
     refresh: std::sync::Arc<Notify>,
     share: String,
@@ -204,6 +205,7 @@ impl View {
             return Ok(Some(Exit::Quit));
         }
         let mut code = key.code;
+        self.action_hint = None;
         if let Actions(i) = self.overlay {
             let actions = self.actions();
             if code != Enter {
@@ -215,7 +217,15 @@ impl View {
                 };
                 return Ok(None);
             }
-            let Some(action) = actions[i].0 else { return Ok(None) };
+            let Some(action) = actions[i].0 else {
+                self.action_hint = Some(match actions[i].1 {
+                    "x" => "No active transfer · Esc back",
+                    _ if self.active.is_some() => "Transfer in progress · Esc back",
+                    _ if self.shared => "Switch to Network · Esc back",
+                    _ => "No file selected · Esc back",
+                });
+                return Ok(None);
+            };
             code = action;
             self.overlay = Files;
         }
@@ -414,6 +424,30 @@ mod tests {
         assert!(matches!(view.overlay, Overlay::Files));
         assert_eq!(view.filter, "q");
         assert!(contains(&terminal, "Saved report"));
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_ledger_adapts_to_width() -> Result<()> {
+        let mut view = View { downloads: "downloads".into(), peers: 2, ..View::default() };
+        let file = Entry { name: "north-ridge.jpg".into(), size: 42 * 1024 * 1024 };
+        view.catalog.insert(file, vec!["192.168.1.24:9001".parse()?, "192.168.1.31:9002".parse()?]);
+        view.rebuild(true);
+        for (width, height) in [(80, 23), (74, 21), (54, 17), (40, 12), (34, 9)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height))?;
+            terminal.draw(|f| view.draw(f, 0))?;
+            assert_eq!(contains(&terminal, "SOURCES"), width >= 54);
+            assert_eq!(contains(&terminal, "192.168.1.24"), width >= 74);
+            assert!(contains(&terminal, "42 MiB"));
+            if width == 80 {
+                assert!(contains(&terminal, "downloads/north-ridge.jpg"));
+                let buffer = terminal.backend().buffer();
+                assert_eq!(buffer[(0, 0)].bg, Color::Rgb(240, 236, 221));
+                for x in 1..79 {
+                    assert_eq!(buffer[(x, 8)].bg, Color::Rgb(36, 73, 197));
+                }
+            }
+        }
         Ok(())
     }
 

@@ -125,7 +125,7 @@ impl Launcher {
             }
         } else {
             if !compact {
-                let heading = if w >= 55 { "     NO.   MODE                 PURPOSE" } else { "    NO.   MODE" };
+                let heading = if w >= 55 { "    NO.   MODE                 PURPOSE" } else { "    NO.   MODE" };
                 lines.push(Line::from(heading).fg(MUTED));
                 lines.push(Line::from("─".repeat(w as usize)).fg(MUTED));
             }
@@ -135,7 +135,8 @@ impl Launcher {
                     lines.push(Line::default());
                 }
                 let desc = if w >= 55 { *desc } else { "" };
-                lines.push(menu_line(&format!("{:02}    {label:<21}{desc}", i + 1), i == self.choice));
+                let text = format!("{:02}    {label:<21}{desc}", i + 1);
+                lines.push(menu_line(&format!("{text:<width$}", width = w as usize - 4), i == self.choice));
             }
         }
         menu_window(f, inner, lines, selected);

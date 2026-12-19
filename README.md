@@ -4,7 +4,7 @@ Shellshare is a Rust terminal application for exchanging files on a trusted
 network. A tracker keeps a short-lived catalog of filenames, sizes and peer
 addresses. File data travels directly between peers over TCP.
 
-![Shellshare downloading a file with the network catalog, peer details and progress bar visible](docs/screenshots/transfer.png)
+![Shellshare file ledger showing seven listings, source addresses and an active download](docs/screenshots/transfer.png)
 
 **Use a trusted network.** Connections are plaintext and unauthenticated.
 Anyone who can reach a peer can request supported files in its share directory,
@@ -30,7 +30,7 @@ needs a terminal with raw mode and alternate-screen support.
 Run `shellshare` without arguments. Use ↑ and ↓ to select an item and Enter
 to open it. Esc returns to the previous screen.
 
-![Shellshare home screen with Join a network selected](docs/screenshots/home.png)
+![Session setup with Join a network selected](docs/screenshots/home.png)
 
 - **Host a network** starts a tracker and a sharing peer together.
 - **Join a network** connects to an existing tracker and starts a sharing peer.
@@ -62,7 +62,7 @@ Open **Actions** with **m** or F1. Use ↑ and ↓ to highlight an action and
 Enter to run it. Unavailable actions are dimmed. Shortcuts also work directly
 from the file list.
 
-![Actions menu with Share a file selected and keyboard shortcuts listed](docs/screenshots/actions.png)
+![Actions menu with Share a file selected alongside transfer progress](docs/screenshots/actions.png)
 
 | Key | Action |
 | --- | --- |
@@ -79,11 +79,15 @@ from the file list.
 | h | End the session and return home |
 | q | Quit from the file list or home screen |
 
-The network catalog includes your own listings. Wider screens show a session
-panel with details about the selected file. One foreground transfer runs at a
-time. Serving and discovery continue in the background. Leaving a session
-stops its listener and interrupts transfers it is serving. Ctrl+C exits
-immediately.
+The network catalog includes your own listings. The **Sources** column counts
+peers offering each file. **From** shows the first source address. On narrow
+terminals these columns collapse. Press **i** to see the full addresses and
+the exact file size. The line below the list shows where the selected file
+will be saved.
+
+One foreground transfer runs at a time. Serving and discovery continue in
+the background. Leaving a session stops its listener and interrupts transfers
+it is serving. Ctrl+C exits immediately.
 
 ## Command-line use
 

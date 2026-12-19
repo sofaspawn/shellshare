@@ -45,8 +45,8 @@ pub fn rule(f: &mut Frame, area: Rect, ch: char) {
 pub fn header(f: &mut Frame, area: Rect, title: &str, stamp: &str) {
     let label = Line::from(vec![" SHELLSHARE ".bg(ACCENT).fg(PAPER).bold(), format!("  {title}").bold()]);
     let top = row(area, 0);
-    if label.width() + stamp.width() + 1 <= area.width as usize {
-        f.render_widget(Line::from(stamp).right_aligned().fg(ACCENT).bold(), top);
+    if label.width() + stamp.width() < area.width as usize {
+        f.render_widget(Line::from(stamp.fg(ACCENT).bold()).right_aligned(), top);
     }
     f.render_widget(label, top);
     rule(f, row(area, 1), '═');
@@ -149,13 +149,10 @@ impl View {
                 selected = lines.len();
             }
             let text = format!("{key:<8}{label:<23}");
-            let line = if code.is_none() {
-                let prefix = if i == index { "› " } else { "  " };
-                Line::from(format!("{prefix}{text}")).fg(MUTED)
-            } else if i == index {
+            let line = if i == index {
                 Line::from(format!("› {text}")).bg(ACCENT).fg(PAPER).bold()
             } else {
-                Line::from(format!("  {text}"))
+                Line::from(format!("  {text}")).fg(if code.is_none() { MUTED } else { INK })
             };
             lines.push(line);
         }
@@ -185,7 +182,12 @@ impl View {
             }
         }
         rule(f, row(area, bottom), '─');
-        f.render_widget(Line::from("↑↓ move      enter run      esc back").centered(), row(area, bottom + 1));
+        let help = self.action_hint.unwrap_or(if w >= 36 {
+            "↑↓ move      enter run      esc back"
+        } else {
+            "↑↓ move  enter run  esc back"
+        });
+        f.render_widget(Line::from(help).centered(), row(area, bottom + 1));
     }
 
     fn file_list(&mut self, f: &mut Frame, head: Rect, list: Rect) {
@@ -232,12 +234,14 @@ impl View {
             let mut name = file.name.as_str();
             let clipped = name.width() > name_width;
             if clipped {
-                while name.width() >= name_width {
-                    name = &name[..name.char_indices().next_back().unwrap().0];
+                while name.width() >= name_width
+                    && let Some((end, _)) = name.char_indices().next_back()
+                {
+                    name = &name[..end];
                 }
             }
             let suffix = if clipped { "…" } else { "" };
-            let pad = name_width - name.width() - suffix.len().min(1);
+            let pad = name_width - name.width() - usize::from(clipped);
             let mut text = format!("{:0digits$}    {name}{suffix}{:pad$}{:>11}", i + 1, "", bytes(file.size));
             if sources {
                 let peers = &self.catalog[file];
@@ -256,13 +260,13 @@ impl View {
         if let Some(d) = &self.active {
             let (ratio, rate) = d.stats();
             let verb = if d.importing { "COPY" } else { "IN" };
-            let bar_len = if w >= 73 { 25 } else { w.saturating_sub(42).max(5) as usize };
+            let bar_len = if w >= 73 { 25 } else { w.saturating_sub(42).clamp(5, 25) as usize };
             let bar = gauge(ratio, bar_len);
-            let start = if w >= 73 { 24 } else { w.saturating_sub((bar.len() + rate.len() + 3) as u16).max(9) };
-            let label = format!("{verb:<5}{}", d.file.name);
-            f.render_widget(Line::from(tail(&label, start as usize - 1)).bold(), area);
+            let start = w.saturating_sub((bar.width() + rate.width() + 2) as u16).clamp(8, 24);
+            let label = format!("{verb:<5}{}", tail(&d.file.name, start as usize - 6));
+            f.render_widget(Line::from(label).bold(), area);
             f.render_widget(Line::from(bar).fg(ACCENT).bold(), area.indent(start));
-            f.render_widget(Line::from(rate).right_aligned().fg(MUTED), area);
+            f.render_widget(Line::from(rate.fg(MUTED).not_bold()).right_aligned(), area);
         } else {
             let (text, color) =
                 if !self.error().is_empty() { (self.error(), WARN) } else { (self.message.as_str(), ACCENT) };
@@ -310,7 +314,7 @@ impl View {
                     if n == 1 { "" } else { "s" },
                     if peers == 1 { "" } else { "s" }
                 );
-                f.render_widget(Line::from(label).fg(MUTED).right_aligned(), tabs);
+                f.render_widget(Line::from(label.fg(MUTED)).right_aligned(), tabs);
             }
         }
         if h >= 13 {
@@ -328,7 +332,7 @@ impl View {
             let available = w as usize - prefix.width() - action.len() - 1;
             let name = tail(&std::path::Path::new(root).join(&entry.name).display().to_string(), available);
             f.render_widget(Line::from(format!("{prefix}{name}")).fg(ACCENT).bold(), path);
-            f.render_widget(Line::from(action).right_aligned().fg(MUTED), path);
+            f.render_widget(Line::from(action.fg(MUTED)).right_aligned(), path);
         }
         if h >= 17 {
             rule(f, row(area, h - 4), '┄');
