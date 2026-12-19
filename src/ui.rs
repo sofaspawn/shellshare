@@ -15,7 +15,7 @@ use ratatui::layout::Constraint::{Length, Min};
 use ratatui::{
     DefaultTerminal,
     prelude::*,
-    widgets::{Block, BorderType, Clear, Gauge, Paragraph, Wrap},
+    widgets::{Block, Clear, Paragraph, Wrap},
 };
 use tokio::{
     sync::Notify,
@@ -87,6 +87,8 @@ struct View {
     downloads: String,
     tracker: String,
     peer: String,
+    local_ip: String,
+    peers: usize,
 }
 
 fn read_key() -> Result<Option<KeyEvent>> {
@@ -130,7 +132,7 @@ fn bytes(n: u64) -> String {
     let mut size = n as f64;
     for unit in ["B", "KiB", "MiB", "GiB", "TiB", "PiB"] {
         if size < 1024.0 {
-            return if unit == "B" { format!("{n} B") } else { format!("{size:.1} {unit}") };
+            return format!("{} {unit}", format!("{size:.1}").trim_end_matches(".0"));
         }
         size /= 1024.0;
     }
@@ -220,7 +222,10 @@ impl View {
         match (&mut self.overlay, code) {
             (Confirm(exit), Enter) => return Ok(Some(*exit)),
             (Details(_), Esc | Enter | Char('i')) | (Confirm(_), Esc) => self.overlay = Files,
-            (Details(n), Down) => *n = (*n + 1).min(12),
+            (Details(n), Down) => {
+                *n = (*n + 1)
+                    .min(13 + self.rows.get(self.cursor).and_then(|file| self.catalog.get(file)).map_or(0, Vec::len))
+            }
             (Details(n), Up) => *n = n.saturating_sub(1),
             (Picker(picker), key) => {
                 match picker.key(key) {
@@ -307,6 +312,7 @@ pub async fn interact(terminal: &mut DefaultTerminal, peer: &Peer, addr: SocketA
         downloads: peer.downloads.display().to_string(),
         tracker: peer.tracker.clone(),
         peer: addr.to_string(),
+        local_ip: addr.ip().to_string(),
         ..View::default()
     };
     let mut ticker = interval(Duration::from_millis(50));
@@ -338,6 +344,7 @@ pub async fn interact(terminal: &mut DefaultTerminal, peer: &Peer, addr: SocketA
                     Ok(entries) => {
                         app.listing_error.clear();
                         if app.catalog != entries {
+                            app.peers=entries.values().flatten().collect::<std::collections::HashSet<_>>().len();
                             app.catalog = entries;
                             if !app.shared { app.rebuild(false); }
                         }

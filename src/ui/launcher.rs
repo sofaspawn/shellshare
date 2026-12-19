@@ -22,10 +22,10 @@ impl Role {
 
 const ROLES: [Role; 3] = [Role::Host, Role::Join, Role::Tracker];
 const MENU: [(&str, &str); 4] = [
-    ("Host a network", "Start a tracker and share files from this machine."),
-    ("Join a network", "Connect to a tracker, browse and share files."),
-    ("Run a tracker", "Provide discovery only, without sharing files."),
-    ("Quit", ""),
+    ("Host a network", "Share files and run discovery here."),
+    ("Join a network", "Browse files on an existing network."),
+    ("Run a tracker", "List peers without sharing files."),
+    ("Quit", "Close Shellshare."),
 ];
 
 const FIELDS: [(&str, &str); 6] = [
@@ -95,67 +95,74 @@ impl Launcher {
 
     fn draw(&self, f: &mut Frame) {
         let Some(area) = screen(f) else { return };
-        let compact = area.height < 19 || area.width < 60;
-        let (height, top, bottom) = if compact { (14, 1, 1) } else { (19, 3, 2) };
-        let panel = center(area, 72, height);
-        let [brand, body, notice, keys] =
-            Layout::vertical([Length(top), Min(1), Length(bottom), Length(1)]).areas(panel);
-        let name = "  ⇄  Shellshare  ".bg(ACCENT).fg(INK).bold();
-        f.render_widget(Line::from(vec![name, "   Peer-to-peer files".fg(MUTED)]), brand);
-        let title = if self.setup.is_some() { MENU[self.choice].0 } else { "Start a session" };
-        let block = panel_block(title);
-        let inner = block.inner(body);
-        f.render_widget(block, body);
+        let w = area.width;
+        let h = area.height;
+        let compact = h < 20;
+        let stamp = if self.setup.is_none() { "FORM  01" } else { "FORM  02" };
+        header(f, area, "Session setup", stamp);
+        let top = if compact { 2 } else { 4 };
+        let bottom = if compact { h - 3 } else { 15 };
+        let inner = Rect::new(area.x, area.y + top, area.width, bottom - top);
         let mut lines = Vec::new();
-        if !compact {
-            lines.push(Line::default());
-        }
         let selected;
         if let Some(role) = self.setup {
-            selected = lines.len() + self.field;
-            lines.push(menu_line("Start session", self.field == 0));
+            selected = self.field;
+            lines.push(menu_line(&format!("Start session    {}", MENU[self.choice].0), self.field == 0));
             for (i, &id) in role.fields().iter().enumerate() {
                 let focused = self.field == i + 1;
                 let edit = self.editing.as_ref().filter(|_| focused);
-                let value = edit.unwrap_or(&self.values[id]);
+                let value = tail(edit.unwrap_or(&self.values[id]), w.saturating_sub(23) as usize);
                 let suffix = if edit.is_some() { "▏" } else { "" };
-                let text =
-                    format!("{:<16} {}{}", FIELDS[id].0, tail(value, inner.width.saturating_sub(23) as usize), suffix);
-                lines.push(menu_line(&text, focused));
+                lines.push(menu_line(&format!("{:<16} {value}{suffix}", FIELDS[id].0), focused));
             }
             if !compact {
-                lines.push(Line::default());
                 let hint = if self.field == 0 {
                     "Choose a field to edit it, or start with these settings."
                 } else {
                     FIELDS[role.fields()[self.field - 1]].1
                 };
-                lines.push(Line::from(format!("   {hint}")).fg(MUTED));
+                lines.extend([Line::default(), Line::from(format!("    {hint}")).fg(MUTED)]);
             }
         } else {
-            selected = lines.len() + self.choice * if compact { 1 } else { 3 };
+            if !compact {
+                let heading = if w >= 55 { "     NO.   MODE                 PURPOSE" } else { "    NO.   MODE" };
+                lines.push(Line::from(heading).fg(MUTED));
+                lines.push(Line::from("─".repeat(w as usize)).fg(MUTED));
+            }
+            selected = if compact { self.choice } else { 3 + self.choice * 2 };
             for (i, (label, desc)) in MENU.iter().enumerate() {
-                lines.push(menu_line(label, i == self.choice));
-                if !compact && !desc.is_empty() {
-                    lines.push(Line::from(format!("     {desc}")).fg(MUTED));
+                if !compact {
                     lines.push(Line::default());
                 }
+                let desc = if w >= 55 { *desc } else { "" };
+                lines.push(menu_line(&format!("{:02}    {label:<21}{desc}", i + 1), i == self.choice));
             }
         }
         menu_window(f, inner, lines, selected);
-        let (msg, color) = match (&*self.error, self.setup, compact) {
-            ("", None, _) => ("Choose how to connect.", MUTED),
-            ("", _, true) => ("Trusted networks only · Plaintext", MUTED),
-            ("", _, false) => ("Trusted networks only · Files are shared without encryption.", MUTED),
-            (error, _, _) => (error, WARN),
-        };
-        f.render_widget(Paragraph::new(msg).fg(color).wrap(Wrap { trim: true }), notice);
+        if !compact {
+            rule(f, row(area, bottom), '─');
+        }
+        let notice = row(area, h - 3);
+        if !self.error.is_empty() {
+            f.render_widget(Line::from(self.error.as_str()).fg(WARN), notice);
+        } else if self.setup.is_some() {
+            let text = if w >= 60 {
+                "Trusted networks only · Files are shared without encryption."
+            } else {
+                "Trusted networks only · Plaintext"
+            };
+            f.render_widget(Line::from(text).fg(MUTED), notice);
+        }
+        if !compact {
+            rule(f, row(area, h - 2), '─');
+        }
         let help = match (&self.editing, self.setup) {
             (Some(_), _) => "Enter save  Esc undo  ^U clear",
             (_, Some(_)) => "↑↓ move   Enter select   Esc back",
-            _ => "↑↓ move   Enter select   q quit",
+            _ if w >= 41 => "↑↓ move      enter select      q quit",
+            _ => "↑↓ move   enter select   q quit",
         };
-        footer(f, keys, help);
+        f.render_widget(Line::from(help).centered(), row(area, h - 1));
     }
 
     fn key(&mut self, key: KeyEvent) -> Option<Choice> {
@@ -239,9 +246,11 @@ async fn monitor(terminal: &mut DefaultTerminal, addr: SocketAddr, tracker: trac
             }
         }
         terminal.draw(|f| {
-            let [top, body, bottom] = Layout::vertical([Length(1), Min(1), Length(1)]).areas(f.area());
-            f.render_widget(Line::from(format!(" ● Tracker running   {addr}")).fg(ACCENT).bold(), top);
-            offset = offset.min(rows.len().saturating_sub(body.height.saturating_sub(2) as usize));
+            let Some(area) = screen(f) else { return };
+            header(f, area, "Tracker running", &addr.to_string());
+            let [_, top, body, bottom] = Layout::vertical([Length(3), Length(2), Min(1), Length(1)]).areas(area);
+            f.render_widget(Line::from(format!("Connected peers · {}", rows.len())).fg(ACCENT).bold(), top);
+            offset = offset.min(rows.len().saturating_sub(body.height as usize));
             let mut content: Vec<_> = rows
                 .iter()
                 .skip(offset)
@@ -251,8 +260,7 @@ async fn monitor(terminal: &mut DefaultTerminal, addr: SocketAddr, tracker: trac
             if rows.is_empty() {
                 content.push(Line::from("  Waiting for peers…").fg(MUTED));
             }
-            let block = panel_block(&format!("Connected peers · {}", rows.len()));
-            f.render_widget(Paragraph::new(content).block(block), body);
+            f.render_widget(Paragraph::new(content), body);
             footer(f, bottom, "↑↓ scroll   Esc stop & return   q quit");
         })?;
     }
